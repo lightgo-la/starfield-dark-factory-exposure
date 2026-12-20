@@ -90,15 +90,37 @@ def candidate_versions(state: State, package: str, running: tuple, cache: dict) 
     return [(tuples[at], texts[at]) for at in sorted(picks)]
 
 
+HORIZON_DAYS = 5        # least number of days an exposure is counted as staying open if not closed today
+
+
+def deferral_days(wset: frozenset, day: int) -> int:
+    """Days until the deployment's next window after `day`: how long an exposure it holds stays
+    open if it is not closed today."""
+    for step in range(1, 8):
+        if (day + step) % 7 in wset:
+            return step
+    return 7
+
+
+def span_weight(base: int, exploited: bool, fix_by: int, day: int, days: int) -> int:
+    """Weight over the `days` days from `day` of an exposure with weight `base` = criticality x
+    severity: ten times as much if its advisory is exploited, five times as much from the day
+    after `fix_by` on."""
+    late = max(0, day + days - max(day, fix_by + 1))
+    return base * (EXPLOITED_FACTOR if exploited else 1) * (days + (OVERDUE_FACTOR - 1) * late)
+
+
 def make_plan(state: State, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches
     """The upgrades of the plan for `day` (rules 3 and 4 of spec §1).
 
     For every deployment in its window and every package it runs that has open exposures, the
     best released newer version to move to is the one that removes the most weight of this
     package's exposures net of the weight of exposures the new version would open to other
-    advisories; the (deployment, package) pairs are then taken by that net weight, highest first.
-    A pair is only a candidate when some newer version closes at least one of its exposures, so
-    the plan is full unless nothing more can be closed."""
+    advisories. Weight is counted over the days an exposure stays open if it is not closed today
+    (until the deployment's next window, at least `HORIZON_DAYS`), with the fivefold weight from
+    the day after fix-by on. The (deployment, package) pairs are then taken by that net weight,
+    highest first. A pair is only a candidate when some newer version closes at least one of its
+    exposures, so the plan is full unless nothing more can be closed."""
     if slots <= 0:
         return []
     weekday = day % 7
@@ -118,14 +140,13 @@ def make_plan(state: State, day: int, slots: int) -> list[dict]:  # pylint: disa
         if not deployment.exposures or weekday not in deployment.wset:
             continue
         criticality = deployment.criticality
+        days = max(deferral_days(deployment.wset, day), HORIZON_DAYS)
         by_package: dict[str, dict] = {}
         for advisory_id, exposure in deployment.exposures.items():
             advisory = state.advisories[advisory_id]
             exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
-            base = criticality * advisory.severity * (EXPLOITED_FACTOR if exploited else 1)
-            late = day > exposure["fix_by"]
-            by_package.setdefault(exposure["package"], {})[advisory_id] = (
-                base * (OVERDUE_FACTOR if late else 1))
+            by_package.setdefault(exposure["package"], {})[advisory_id] = span_weight(
+                criticality * advisory.severity, exploited, exposure["fix_by"], day, days)
         for package, open_weights in by_package.items():
             running = version_tuple(deployment.packages[package])
             best = None
@@ -139,7 +160,7 @@ def make_plan(state: State, day: int, slots: int) -> list[dict]:  # pylint: disa
                     if advisory_id not in open_weights:
                         exploited = (advisory.exploited_day is not None
                                      and advisory.exploited_day <= day)
-                        opened += (criticality * advisory.severity
+                        opened += (criticality * advisory.severity * days
                                    * (EXPLOITED_FACTOR if exploited else 1))
                 value = sum(closed) - opened
                 if best is None or (value, at) > best[:2]:

@@ -73,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
             if kind.startswith("text/html"):
                 head.append("Cache-Control: no-store")
                 head.append("X-Content-Type-Options: nosniff")
-                head.append("Content-Security-Policy: default-src 'none'; script-src "
+                head.append("Content-Security-Policy: default-src 'none'; img-src data:; script-src "
                             "'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
         if self.close_connection:
             head.append("Connection: close")

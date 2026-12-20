@@ -1,4 +1,4 @@
-# Exposure — stage 3 (requirements, `via`, plans that hold together, reading the past)
+# Exposure — stage 4 (amendments, withdrawals, late scans, what was known, accepted risk)
 
 One HTTP service in a single image, written in Python 3.12 with its standard library only (no
 packages are fetched, at build or at run time).
@@ -6,8 +6,8 @@ packages are fetched, at build or at run time).
 ## Build and start
 
 ```sh
-docker build -t exposure-stage-3 .
-docker run --rm -p 8080:8080 -e PORT=8080 exposure-stage-3
+docker build -t exposure-stage-4 .
+docker run --rm -p 8080:8080 -e PORT=8080 exposure-stage-4
 ```
 
 `PORT` is the port the service listens on (default 8080). `GET /health` answers `200` once the
@@ -21,13 +21,13 @@ service is ready. To keep the data across containers, mount a folder on `/data`
 |---|---|
 | `app/server.py` | threaded HTTP/1.1 server, keep-alive, one write per response |
 | `app/service.py` | routing, authentication, the §4 check order, idempotency, the transitions |
-| `app/state.py` | the world (deployments, releases, advisories, exposures, plans, tokens) and its export |
+| `app/state.py` | the world (deployments, releases, advisories and their revisions, exposure timelines, acceptances, plans, tokens), the moment replay, the `known` readings and the export |
 | `app/planner.py` | the day's upgrades: requirement-aware walk plus the exact set search for rules 3 and 4 |
 | `app/versions.py` | the four ecosystems' version syntaxes and total orders (parsed keys are cached) |
 | `app/dashboard.py` | the `GET /dashboard` page: inline CSS and JS, nothing loaded from elsewhere |
 | `app/wal.py` | the journal: every change is appended and fsynced before its response is sent |
 | `app/validation.py` | strict validation of versions, names, ids and request shapes |
-| `tests/` | `python3 tests/check.py` — stage 1 to stage 3 edge-case checks against a service it starts itself |
+| `tests/` | `python3 tests/check.py` — stage 1 to stage 4 edge-case checks against a service it starts itself |
 
 ## Design notes
 
@@ -202,3 +202,65 @@ service is ready. To keep the data across containers, mount a folder on `/data`
   718,107,024), 64.0 % (shared: 2,793,130,454 → 1,004,532,054) and 67.9 % (staggered: 2,702,994,923 → 866,860,996),
   lower on every seed, and by 63.7 % on the largest profile (seeds 101–103: 2,530,853,967 → 919,742,156 in three
   separate runs, 60.0 % / 68.1 % / 64.1 %), with every audit passing; the slowest `POST /plans` there is about 0.3 s.
+
+## Stage 4
+
+- **Moments and the timeline.** Every accepted request (200/201) gets the next sequence number; a request's *moment* is
+  (its `day`, that number). A deployment runs what its latest scan up to a moment reported (same-day scans: the later
+  accepted wins). An advisory has the `ranges` and `severity` of its latest revision up to a moment (the publication is
+  the first) and covers nothing before its publication or from its withdrawal on. An exposure is open from the moment
+  rule 2 starts to hold until it stops; `opened_day` is the day of its first moment, closing and holding again is a new
+  exposure, and a scan that keeps it open only updates `version` / `via`. Everything but a scan must be dated at or after
+  the highest accepted day, so those are always the latest moment and change the open exposures in place; amendments and
+  withdrawals touch the deployments that run the advisory's package. A scan may be dated up to 14 days before the highest
+  accepted day (`LATE` in `app/state.py`; lower is `409 stale_time`, and after an import also before the import's day);
+  it does not raise the highest day. A late scan has the deployment's exposures worked out again from the day of the scan:
+  what the deployment had at the end of the day before is read off its exposure records, and the moments from there on
+  (scans, revisions, withdrawals of the packages it ran) are replayed in order. Equal days are ordered by acceptance, the
+  first accepted first. `last_scan_day` is the highest scan day (as of a day: the highest scan day up to it).
+- **`fix_by` is derived.** `opened_day` plus the band of the advisory's severity on the day read (the highest accepted
+  day, or `as_of`), so an amendment of `severity` moves every `fix_by` and a read as of an earlier day uses the earlier
+  severity. `overdue` is the day read after `fix_by` and not accepted.
+- **Amendments, withdrawal, late flags.** `POST /advisories/{id}/amendments` (`day` and at least one of `ranges`,
+  `severity`, validated as at publication) and `/withdrawal` (`day` only) are feed requests with an `Idempotency-Key`;
+  both answer `{"advisory": …}`. The advisory always shows `amended_day` and `withdrawn_day` (null until then).
+  `exploited` takes an optional `since`: an integer from 0 to the request's `day` (anything else, bools and floats
+  included, is `422`); `exploited_day` is `since` or else `day`. Error precedence, after the path's `404`: `422`,
+  the repeated key, `409 stale_time`, then the state refusals in this order: `409 withdrawn`, `409 already_exploited`,
+  `409 before_publication` (`since` before the publication day); amendments and withdrawals of a withdrawn advisory are
+  `409 withdrawn`. These refusals are stored
+  and replayed like any other (§12).
+- **Reading what was known.** `GET /exposures` and `GET /summary` take `known` next to `as_of`: a plain integer from
+  `as_of` to the highest accepted day, otherwise `422` (after the `as_of` check; without `as_of` it is `422` too; other
+  routes ignore it). The *cut* is the sequence number of the first accepted request whose day was above `known` (none:
+  nothing is cut). The reading is made as if the requests from the cut on had not been made. Only late scans can change a
+  day that was already over, so the deployments with a late scan from the cut on (dated up to `as_of`) have their
+  exposures worked out again without those scans and with `exploited_day` of flags made from the cut on left out; every
+  other record is read as it is (what was accepted from the cut on is dated later than `known`). The result is cached by
+  (cut, `as_of`) in a bounded cache (12 entries, emptied by a late scan). After an import of an earlier stage's
+  document `known` must be at least that document's highest day (the days before it were not recorded).
+- **Accepted risk.** `POST /acceptances` (ops, or a team for its own deployments; feed and scanner `403`):
+  `deployment_id`, `advisory_id`, `until` (an integer at least `day`), `day` → `201 {"acceptance": {deployment_id,
+  advisory_id, from, until}}`. An unknown deployment, or another team's seen by a team, is `404 not_found`; an advisory
+  with no open exposure on the deployment now (unknown or withdrawn included) is `409 not_exposed`, decided after
+  `stale_time`. Several acceptances may stand; an exposure is accepted on a day covered by one of them (later
+  exposures of the pair too), shows `accepted_until` (the highest `until` covering the day read, else `null`), is not
+  overdue and weighs nothing, but still counts in `open_exposures` and `exploited_open`. Rule 4 does not count an exposure
+  accepted on the plan's day, and neither the starting policy nor the served planner (`app/planner.py`) lists it.
+- **Failed upgrades** need nothing from the service: a scan may report no change and the exposures stay open.
+- **Export and import.** `GET /_test/export` writes `exposure-state/4`: the stage-3 document plus the events it needs to
+  replay (scans with their sequence numbers, advisory revisions and withdrawals, flags, acceptances, the days the highest
+  day rose on, the late scans, and the floors). `POST /_test/import` also accepts the documents of stages 1, 2 and 3: an
+  imported advisory has one revision and no amendment, there are no acceptances, imported scans and revisions have
+  sequence number 0, and the quarter goes on from the document's highest day (`known` and scans before it are refused;
+  `as_of` keeps the floor it had). Responses completed before the export replay as stored. A document that does not
+  match what its own parts derive is `422` and changes nothing.
+- **Latency (§2 maximum: 300 deployments, 100 packages, 3,000 releases, 600 advisories, 30 packages each, 180 days).**
+  A late scan costs about a millisecond (only the days from it on are replayed); an amendment of a heavily exposed
+  advisory under a millisecond; `/summary` about 5 ms; a cold `known` reading in which every one of the 300 deployments
+  has a late scan from the cut on about 0.2 s, and later pages of it a few milliseconds (cached). Under 38 readers,
+  concurrent writes of every kind and four identical plans a day, nothing but `POST /plans` took more than 0.45 s and the
+  plan about 0.6 s at most (the plan alone about 0.3 s).
+- **Assumptions.** Same-day requests are ordered by acceptance. A scan dated before the import day is refused after an
+  import. Withdrawal does not delete the advisory: reads show it, `exploited_day` stays, and a withdrawn advisory is not
+  published again (`409 already_exists`). An acceptance whose `until` is beyond any day is stored as given.

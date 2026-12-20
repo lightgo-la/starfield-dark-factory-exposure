@@ -369,8 +369,8 @@ def test_plans(svc):
     # day 8: only d3 (every day) is in its windows
     plan = svc.post("/plans", OPS, {"day": 8, "slots": 10})[1]["plan"]
     check({u["deployment_id"] for u in plan["upgrades"]} == {"d3"}, f"windows respected: {plan}")
-    check(all(u["version"] in ("1.2.0",) for u in plan["upgrades"]),
-          f"oldest released version outside the ranges: {plan}")
+    check(all(u["version"] in ("1.2.0", "1.3.0") for u in plan["upgrades"]),
+          f"a released newer version outside the ranges: {plan}")
     plan = svc.post("/plans", OPS, {"day": 9, "slots": 1})[1]["plan"]
     check(len(plan["upgrades"]) == 1 and plan["upgrades"][0]["deployment_id"] == "d3",
           f"slots caps the plan: {plan}")

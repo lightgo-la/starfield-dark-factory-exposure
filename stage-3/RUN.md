@@ -144,4 +144,20 @@ service is ready. To keep the data across containers, mount a folder on `/data`
   of two packages) options and the slot bound cuts a set at `slots` upgrades; on the simulator's largest profile
   (300 deployments × 30 packages, ~4,400 candidate exposures, slots up to 18) the slowest `POST /plans` measured about
   0.3–0.4 s in-process, median 0.02–0.07 s; every other request stays in single-digit milliseconds. A plan is one request
-  under the global lock, so concurrent requests queue behind it rather than being cut.
+  under the global lock, so concurrent requests queue behind it rather than being cut. As a guard, `TIME_LIMIT` (0.6 s)
+  stops all further searching in one plan (`app/planner.py`); what the plan holds then still satisfies rule 3, and only a
+  requirement graph built to defeat the search (30 packages × 7 releases chained so that no set is ever consistent, 300
+  deployments) reaches it: that plan answers in 0.6 s.
+- **The plan actually served (`plan_improved`).** The starting policy above is `plan_baseline`; `POST /plans` runs a
+  value-driven planner and then *finishes with the same completion routine*, so rules 3 and 4 hold exactly. Phase 1:
+  every (deployment, package) with an open exposure and every usable newer release that stands for a stretch between
+  advisory boundaries is a candidate; a candidate is valued by the weight of the open exposures it closes (counted over the
+  days they stay open if not closed today — until the deployment may next be upgraded, at least 5 — with ten times for
+  exploited and five times from the day after `fix_by`) less the weight of exposures it would open to other advisories. A
+  candidate that rule 3 forbids alone is expanded into its smallest dependency set (`Plan.search`, at most 4 upgrades and
+  400 nodes), valued as a whole. Sets are taken greedily by value per slot they would add; joins of a shared slot already
+  open cost nothing and are tried first (a shared package then pulls in every other deployment's upgrade to that version).
+  Phase 2 is `complete()`: the baseline walk and exact set search fill what is left, exactly as the specification's starting
+  policy would. On `world_3` quarters this lowered the total loss against the baseline by 56.5 % (standard profile,
+  seeds 1–10), 60.6 % (shared) and 65.2 % (staggered), lower on every seed, and by 57.6 % on the largest profile
+  (seeds 101–103); the slowest `POST /plans` at the largest profile is about 0.36 s.

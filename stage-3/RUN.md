@@ -38,7 +38,8 @@ service is ready. To keep the data across containers, mount a folder on `/data`
   cuts such a tail off. Idempotency records, every token ever held and the plans are in the journal.
   `POST /_test/reset` and `POST /_test/import` atomically replace the journal by one record.
 - **Concurrency.** One lock covers every request: the highest-accepted-day check, the mutation, the
-  journal write and the stored response are one atomic step; reads see no half-applied change.
+  journal write and the stored response are one atomic step; reads see no half-applied change. The one
+  request that can take long, `POST /plans`, does **not** compute while holding it (see *Plans off the lock*).
 - **Check order** (§4), first failure wins: token (`401`) → what the caller may do (`403`) → ids in
   the path (`404`) → the body and `Idempotency-Key` header (`422`) → a repeated key (replay, or
   `409 idempotency_key_reuse`) → `stale_time` → the state the request needs (`404`/`409`). Every
@@ -141,23 +142,63 @@ service is ready. To keep the data across containers, mount a folder on `/data`
   sets. Failed searches are remembered per (deployment, advisory) and redone only when that deployment's upgrades (or,
   when the slots were the reason, the shared slots) changed. **Worst case:** the search per deployment is bounded by
   (options per broken requirement)^(packages the deployment runs, ≤ 30) in theory, but each level has at most (releases
-  of two packages) options and the slot bound cuts a set at `slots` upgrades; on the simulator's largest profile
-  (300 deployments × 30 packages, ~4,400 candidate exposures, slots up to 18) the slowest `POST /plans` measured about
-  0.3–0.4 s in-process, median 0.02–0.07 s; every other request stays in single-digit milliseconds. A plan is one request
-  under the global lock, so concurrent requests queue behind it rather than being cut. As a guard, `TIME_LIMIT` (0.6 s)
-  stops all further searching in one plan (`app/planner.py`); what the plan holds then still satisfies rule 3, and only a
-  requirement graph built to defeat the search (30 packages × 7 releases chained so that no set is ever consistent, 300
-  deployments) reaches it: that plan answers in 0.6 s.
+  of two packages) options and the slot bound cuts a set at `slots` upgrades. What makes it cheap in practice:
+  - *Incremental rule 3.* A plan keeps, per deployment, the running versions after its upgrades and a map "required
+    package → holders and ranges"; adding or removing an upgrade re-checks only the requirements of or on the moved
+    packages, never the whole deployment.
+  - *Fail-first branching.* A node collects **all** broken requirements and branches on the one with the fewest ways to
+    be mended; a node where some broken requirement has none is cut at once. (This took the finish phase on the largest
+    allowed state from 100–200 k nodes to about 20 k.)
+  - *Memos that survive between plans* (kept on the state, valid while no release, yank or advisory has changed): the
+    versions that close each open exposure, and for each (package, running version) the candidate target versions
+    with what each closes and opens. Plans for later days reuse them; a forked worker starts with them filled (see
+    below).
+  - *Memo of failures* per (deployment, advisory), redone only when that deployment's upgrades (or, when the slots were
+    the reason, the shared slots) changed.
+
+  Measured on the §2 data maximum (300 deployments × 30 packages, 3,000 releases with requirements, 600 advisories,
+  44,120 open exposures, 20 yanks, 100 freezes): a plan with 1,000 slots takes 0.18–0.25 s, with 6 slots 0.05–0.09 s
+  (in-process, warm; 0.3 s through `Service.handle` with the fork, the journal write and the reply). Over HTTP with 38
+  readers hammering the service (the checker's `probe9`), the slowest plan was 0.44 s and no request took more than
+  that; with four plans asked for at once on top of the readers, the slowest plan was 0.46 s and the slowest other
+  request 0.19 s. On the simulator's largest profile the slowest `POST /plans` is about 0.3 s.
+- **Plans off the lock** (`Service.handle` / `_plan_apart`). `POST /plans` runs the whole §4 pipeline under the lock
+  as every request does (token, role, ids, body, key replay, `stale_time`, `already_planned`); only when the plan itself
+  has to be computed the check raises `NeedPlan` and the lock is released. A worker is then **forked** while briefly
+  holding the lock (so it sees the state exactly as it is, never half-applied; the memos above are filled first), the
+  lock is released, and the worker computes the plan and writes it to a pipe; the request thread reads it, then runs the
+  **whole pipeline again from the top under the lock**. The plan is used only if the state object and `state.epoch`
+  (bumped by every accepted request that changes what a plan depends on, which is everything except plans and token
+  rotations; a reset or import makes a new state object) are those the worker saw; otherwise the plan is computed again,
+  up to `PLAN_TRIES` = 3 times, and after that in-process under the lock, so a stream of changes can delay a plan but
+  never starve it nor give it a stale answer. Because the pipeline runs again at commit, authentication, idempotency
+  replay, `stale_time` and `already_planned` are decided on the state at commit time, exactly as before. Reads
+  (`GET /summary`, `/exposures`, `/deployments/{id}`, `as_of`) take the lock only for their own few milliseconds and never
+  wait for a plan. At most `PLAN_WORKERS` = 2 workers run at once (the CPUs there are); more plans queue without holding
+  the lock, and a queued plan whose day was planned meanwhile is not computed. A worker that does not answer in
+  `PLAN_WAIT` = 2.5 s is killed and the plan is computed in-process; if `fork` fails the same fallback applies. The
+  worker touches no file and no socket (it closes every inherited descriptor but its pipe); the plan is journaled by the
+  request thread at commit as before, and a restart replays the stored plan (it is never recomputed).
+- **The guard.** `TIME_LIMIT` = 0.85 s (from the start of one plan's computation): past it no further set search is
+  started, and what the plan holds still satisfies rule 3, so the only thing that can then be missing is rule 4's
+  completeness. It is a last-resort net against a requirement graph built to defeat the search (30 packages × 7 releases
+  chained so that no set is ever consistent, 300 deployments), **not** something real data reaches: at the §2 maximum
+  above the planner finishes in about 0.25 s and never reaches it (`tests/check.py`
+  `test_the_guard_never_changes_a_plan` checks the plan is identical with the guard out of the way; a plan that does
+  reach the guard logs one line to stderr).
 - **The plan actually served (`plan_improved`).** The starting policy above is `plan_baseline`; `POST /plans` runs a
   value-driven planner and then *finishes with the same completion routine*, so rules 3 and 4 hold exactly. Phase 1:
   every (deployment, package) with an open exposure and every usable newer release that stands for a stretch between
   advisory boundaries is a candidate; a candidate is valued by the weight of the open exposures it closes (counted over the
   days they stay open if not closed today — until the deployment may next be upgraded, at least 5 — with ten times for
   exploited and five times from the day after `fix_by`) less the weight of exposures it would open to other advisories. A
-  candidate that rule 3 forbids alone is expanded into its smallest dependency set (`Plan.search`, at most 4 upgrades and
-  400 nodes), valued as a whole. Sets are taken greedily by value per slot they would add; joins of a shared slot already
+  candidate that rule 3 forbids alone is expanded into a dependency set (`Plan.search`, at most 5 upgrades and 150
+  nodes: the one with the best value per slot among the 12 smallest found is taken). Sets are taken greedily by value per slot they would add; joins of a shared slot already
   open cost nothing and are tried first (a shared package then pulls in every other deployment's upgrade to that version).
-  Phase 2 is `complete()`: the baseline walk and exact set search fill what is left, exactly as the specification's starting
-  policy would. On `world_3` quarters this lowered the total loss against the baseline by 56.5 % (standard profile,
-  seeds 1–10), 60.6 % (shared) and 65.2 % (staggered), lower on every seed, and by 57.6 % on the largest profile
-  (seeds 101–103); the slowest `POST /plans` at the largest profile is about 0.36 s.
+  Every candidate of a pair is tried for a set (not only the pair's best): the set search takes the smallest sets and
+  keeps the best by value per slot. Phase 2 is `finish()`: the baseline's walk and exact set search, made incremental,
+  fill what is left, so rules 3 and 4 hold exactly as the specification's starting policy would give. On `world_3`
+  quarters this lowered the total loss against the baseline by 61.1 % (standard profile, seeds 1–10: 1,844,090,874 →
+  718,107,024), 64.0 % (shared: 2,793,130,454 → 1,004,532,054) and 67.9 % (staggered: 2,702,994,923 → 866,860,996),
+  lower on every seed, and by 63.7 % on the largest profile (seeds 101–103: 2,530,853,967 → 919,742,156 in three
+  separate runs, 60.0 % / 68.1 % / 64.1 %), with every audit passing; the slowest `POST /plans` there is about 0.3 s.

@@ -253,10 +253,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.req_parsed: dict[tuple, tuple] = {}         # (key, order key) -> ((package key, range), ...)
         self.yanked: dict[str, set] = {}                 # key -> order keys of yanked releases
         self.yank_log: list[dict] = []                   # yanks as answered, in order
+        self.rel_stamp: dict[str, int] = {}              # key -> grows when its releases or yanks change
+        self.group_cache: dict[tuple, tuple] = {}        # planner memo: (package, running) -> (stamp, rows)
+        self.closer_cache: dict[tuple, tuple] = {}       # planner memo: (advisory, running) -> (stamp, closers)
         self.advisories: dict[str, Advisory] = {}
         self.by_package: dict[str, list[Advisory]] = {}
         self.plans: dict[int, dict] = {}
         self.highest_day = 0
+        self.epoch = 0                  # grows when something a plan is computed from changes
         self.history_from = 0           # the first day that can be read back with `as_of`
         self.idem: dict[tuple[str, str], IdemRecord] = {}
 
@@ -302,6 +306,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     None if wanted["introduced"] is None else vkey(dep, wanted["introduced"]),
                     None if wanted["fixed"] is None else vkey(dep, wanted["fixed"]))))
             self.req_parsed[(key, at)] = tuple(parsed)
+        self.rel_stamp[key] = self.rel_stamp.get(key, 0) + 1
         keys = self.rel_keys.setdefault(key, [])
         texts = self.rel_texts.setdefault(key, [])
         place = bisect_left(keys, at)
@@ -311,6 +316,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def add_yank(self, key: str, at: tuple, day: int) -> dict:
         """Yank a released version; returns the answer's record."""
         self.yanked.setdefault(key, set()).add(at)
+        self.rel_stamp[key] = self.rel_stamp.get(key, 0) + 1
         record = {**named(key), "version": self.releases[key][at][0], "day": day}
         self.yank_log.append(record)
         return record

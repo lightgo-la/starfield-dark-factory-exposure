@@ -2,11 +2,14 @@
 journaling and the state transitions. `Service.handle` maps one request to (status, body)."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
+import select
 import sys
 import threading
+import time
 import traceback
 from urllib.parse import parse_qs, unquote
 
@@ -21,6 +24,31 @@ from .wal import Journal
 
 JSON_LIMIT = 4 * 1024 * 1024
 BULK_LIMIT = 512 * 1024 * 1024        # /_test/import and /_test/reset
+
+
+PLAN_TRIES = 3          # times a plan is computed off the lock before it is computed under it
+PLAN_WAIT = 2.5         # seconds to wait for a plan worker before it is killed
+PLAN_WORKERS = 2        # plans computed at once (the CPUs there are); the others wait their turn
+_WORKERS = threading.BoundedSemaphore(PLAN_WORKERS)
+
+
+class NeedPlan(Exception):
+    """Raised by the check of `POST /plans` when the plan has not been computed yet: the request
+    is answered again, from the top, once it has been (see `Service.handle`)."""
+
+    def __init__(self, state: State, epoch: int, day: int, slots: int):
+        super().__init__("a plan is needed")
+        self.state, self.epoch, self.day, self.slots = state, epoch, day, slots
+
+
+class Flight:
+    """A plan being computed, which requests asking for the same plan wait for."""
+
+    def __init__(self, state: State):
+        self.state, self.done, self.result = state, threading.Event(), None
+
+
+_OFFER = threading.local()   # (state, epoch, day, slots, upgrades or None, tries) for this request
 
 
 class ApiError(Exception):
@@ -164,6 +192,14 @@ def c_token(state: State, a: dict, _caller: str) -> None:
 def c_plan(state: State, a: dict, _caller: str) -> None:
     if a["day"] in state.plans:
         raise ApiError(409, "already_planned", "that day already has a plan")
+    offer = getattr(_OFFER, "value", None)
+    if offer is not None:
+        if offer[4] is not None and offer[0] is state and offer[1] == state.epoch \
+                and offer[2] == a["day"] and offer[3] == a["slots"]:
+            a["upgrades"] = offer[4]        # computed off the lock on exactly this state
+            return
+        if offer[5] < PLAN_TRIES:
+            raise NeedPlan(state, state.epoch, a["day"], a["slots"])
     a["upgrades"] = planner.make_plan(state, a["day"], a["slots"])
 
 
@@ -287,6 +323,7 @@ class Service:  # pylint: disable=too-many-instance-attributes
 
     def __init__(self, data_dir: str):
         self.lock = threading.Lock()
+        self.flights: dict[tuple, Flight] = {}      # plans being computed, by what they depend on
         self.journal = Journal(data_dir)
         empty = State({"teams": [], "deployments": [], "feed_token": "", "scanner_token": "",
                        "ops_token": ""})
@@ -316,18 +353,112 @@ class Service:  # pylint: disable=too-many-instance-attributes
     # ---- one request ---------------------------------------------------------------------
 
     def handle(self, method: str, target: str, headers, raw: bytes) -> tuple[int, bytes, str]:
-        """Answer one request: (status, body bytes, content type)."""
+        """Answer one request: (status, body bytes, content type). A plan is computed with the
+        lock released (so that nothing else waits for it) on the state as it was when it was
+        asked for; the request is then answered again from the top, under the lock, and the plan
+        is used only if nothing it depends on has changed meanwhile (else it is computed again)."""
+        offer, tries = (None, 0, 0, 0, None, 0), 0
+        while True:
+            _OFFER.value = offer
+            try:
+                found = self._route(method, target, headers, raw)
+                return found if len(found) == 3 else (*found, "application/json")
+            except NeedPlan as need:
+                tries += 1
+                offer = (need.state, need.epoch, need.day, need.slots,
+                         self._plan_apart(need), tries)
+            except ApiError as refusal:
+                return refusal.status, error_body(refusal.code, refusal.message), "application/json"
+            except Invalid as invalid:
+                return 422, error_body("validation_failed", str(invalid)), "application/json"
+            except Exception:  # pylint: disable=broad-exception-caught
+                traceback.print_exc()
+                return (500, error_body("internal_error", "the service failed on this request"),
+                        "application/json")
+            finally:
+                _OFFER.value = None
+
+    def _plan_apart(self, need: NeedPlan) -> list | None:
+        """The plan for `need`, or None when the state has changed since or the worker failed
+        (the caller then asks again). Requests that need the very same plan (same state, epoch,
+        day and slots) share one computation."""
+        key = (id(need.state), need.epoch, need.day, need.slots)
+        with self.lock:
+            flight = self.flights.get(key)
+            if flight is None:
+                flight = self.flights[key] = Flight(need.state)
+                mine = True
+            else:
+                mine = False
+        if not mine:
+            flight.done.wait(PLAN_WAIT + 1)
+            return flight.result
         try:
-            found = self._route(method, target, headers, raw)
-            return found if len(found) == 3 else (*found, "application/json")
-        except ApiError as refusal:
-            return refusal.status, error_body(refusal.code, refusal.message), "application/json"
-        except Invalid as invalid:
-            return 422, error_body("validation_failed", str(invalid)), "application/json"
-        except Exception:  # pylint: disable=broad-exception-caught
-            traceback.print_exc()
-            return (500, error_body("internal_error", "the service failed on this request"),
-                    "application/json")
+            flight.result = self._fork_plan(need)
+            return flight.result
+        finally:
+            flight.done.set()
+            with self.lock:
+                self.flights.pop(key, None)
+
+    def _fork_plan(self, need: NeedPlan) -> list | None:  # pylint: disable=too-many-branches
+        """The plan for `need`, computed by a forked worker that sees the state exactly as it was
+        (the fork is made under the lock, so no request is half-applied in the copy), or None when
+        the state has changed since or the worker failed. The caller holds nothing: while the
+        worker runs, every other request is served."""
+        _WORKERS.acquire()                  # a worker's turn: held until its plan has been read
+        reader, writer = os.pipe()
+        pid = 0
+        try:
+            with self.lock:                 # the state as it is right now
+                if self.state is not need.state or need.state.epoch != need.epoch \
+                        or need.day in need.state.plans:
+                    return None
+                planner.prepare(need.state, need.day)
+                pid = os.fork()
+                if pid == 0:                # the worker
+                    code = 1
+                    try:
+                        os.close(reader)
+                        os.closerange(3, writer)            # no connection of the parent's is
+                        os.closerange(writer + 1, 1 << 16)  # held open by the worker
+                        gc.disable()
+                        payload = dump(planner.make_plan(need.state, need.day, need.slots))
+                        view = memoryview(payload)
+                        while view:
+                            view = view[os.write(writer, view):]
+                        code = 0
+                    finally:
+                        os._exit(code)
+            os.close(writer)
+            writer = -1
+            chunks, limit = [], time.monotonic() + PLAN_WAIT
+            while True:
+                left = limit - time.monotonic()
+                if left <= 0 or not select.select([reader], [], [], left)[0]:
+                    os.kill(pid, 9)
+                    break
+                chunk = os.read(reader, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            _, status = os.waitpid(pid, 0)
+            pid = 0
+            if status != 0:
+                return None
+            return json.loads(b"".join(chunks))
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(reader)
+            if writer >= 0:
+                os.close(writer)
+            if pid:
+                try:
+                    os.waitpid(pid, 0)
+                except OSError:
+                    pass
+            _WORKERS.release()
 
     def _route(self, method: str, target: str, headers, raw: bytes) -> tuple:  # pylint: disable=too-many-return-statements
         path, _, query = target.partition("?")
@@ -473,6 +604,8 @@ class Service:  # pylint: disable=too-many-instance-attributes
                                                                   response))
             return refusal.status, dump(response)
         status, response = apply_(state, args)
+        if name not in ("plan", "token"):
+            state.epoch += 1            # what a plan is computed from has changed
         state.highest_day = max(state.highest_day, args["day"])
         self._commit({"op": name, "a": args}, caller, key, idem_record(path, body, status,
                                                                        response))

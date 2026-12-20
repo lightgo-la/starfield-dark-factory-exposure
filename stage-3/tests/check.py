@@ -1224,6 +1224,262 @@ def test_type_fuzz_new_fields(svc):
     check(svc.call("GET", "/health")[0] == 200, "still up")
 
 
+# ---- the plan at scale, and off the lock -----------------------------------------------------
+
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+SUFFIX = {"plain": lambda i: f"1.{i}.0", "wren": lambda i: f"1.{i}.0" + ("-rc.1" if i % 5 == 0 else ""),
+          "heron": lambda i: f"1.{i}" + ("a1" if i % 7 == 0 else ""), "crane": lambda i: f"1.{i}-1"}
+
+
+class Direct:
+    """The service in this process (so that its planner can be patched and read), with the calls
+    of `Service`."""
+
+    def __init__(self):
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, ROOT)
+        from app import service  # pylint: disable=import-outside-toplevel
+        self.module = service
+        self.service = service.Service(tempfile.mkdtemp(prefix="exposure-direct-"))
+        self.service.start()
+
+    def call(self, method, path, token=None, body=None, key=None, raw=None, headers=None):
+        head = dict(headers or {})
+        if token is not None:
+            head["Authorization"] = f"Bearer {token}"
+        if key is not None:
+            head["Idempotency-Key"] = key
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
+        status, text, _ = self.service.handle(method, path, head, data)
+        return status, (json.loads(text) if text else None)
+
+    def post(self, path, token, body, key=None):
+        return self.call("POST", path, token, body, key or uuid.uuid4().hex)
+
+
+def big_world(svc, deployments=60, packages=40, versions=12, advisories=150, seed=7):
+    """A state of a size where a plan takes real work: requirements between releases, many
+    advisories, deployments that each run 15 packages."""
+    import random  # pylint: disable=import-outside-toplevel
+    rnd = random.Random(seed)
+    body = fleet(deployments, 6)
+    for deployment in body["deployments"]:
+        deployment["windows"] = [0, 1, 2, 3, 4, 5, 6]
+    check(svc.call("POST", "/_test/reset", body=body)[0] == 204, "reset the big world")
+    pk = [(ECOSYSTEMS[i % 4], f"pkg-{i:03d}") for i in range(packages)]
+    for i, (eco, name) in enumerate(pk):
+        peers = [q for q in pk[:i] if q[0] == eco]
+        for v in range(versions):
+            needs = []
+            for q in rnd.sample(peers, min(len(peers), rnd.randint(0, 3))):
+                lo = rnd.randint(0, versions - 3)
+                needs.append({"package": q[1], "range": {"introduced": SUFFIX[eco](lo),
+                                                          "fixed": SUFFIX[eco](lo + rnd.randint(1, 2))}})
+            got = svc.post("/releases", FEED, {"ecosystem": eco, "package": name,
+                                               "version": SUFFIX[eco](v), "day": 0, "requires": needs})
+            check(got[0] == 201, f"release {name} {v}: {got[0]}")
+    for i in range(advisories):
+        eco, name = pk[i % packages]
+        lo = rnd.randint(0, versions - 3)
+        got = svc.post("/advisories", FEED, {
+            "advisory_id": f"A{i:03d}", "ecosystem": eco, "package": name,
+            "ranges": [{"introduced": SUFFIX[eco](lo), "fixed": SUFFIX[eco](rnd.randint(lo + 1, versions - 1))}],
+            "severity": rnd.randint(0, 100), "likelihood": rnd.randint(0, 1000), "day": 0})
+        check(got[0] == 201, f"advisory {i}: {got[0]}")
+    for d in body["deployments"]:
+        running = [{"ecosystem": e, "package": n, "version": SUFFIX[e](rnd.randint(0, versions // 2))}
+                   for e, n in rnd.sample(pk, 15)]
+        got = svc.post(f"/deployments/{d['deployment_id']}/scans", SCANNER, {"day": 0, "packages": running})
+        check(got[0] == 200, f"scan {d['deployment_id']}: {got[0]}")
+    return pk
+
+
+def test_plan_at_scale(svc):
+    """A plan on a big state answers well inside a second, whatever its slots, and replays."""
+    big_world(svc)
+    for day, slots in ((1, 1000), (2, 6), (3, 40)):
+        started = time.time()
+        got = plan(svc, day, slots)
+        took = time.time() - started
+        check(got[0] == 201, f"plan {day} {slots}: {got[0]}")
+        check(took < 0.8, f"plan {day} with {slots} slots took {took:.2f} s")
+        check(len(got[1]["plan"]["upgrades"]) > 0, "the plan has upgrades")
+    got = svc.call("POST", "/plans", OPS, {"day": 4, "slots": 30}, "replay-key")
+    again = svc.call("POST", "/plans", OPS, {"day": 4, "slots": 30}, "replay-key")
+    check(got[0] == 201 and again == got, "a repeated key replays the plan byte for byte")
+    check(code(plan(svc, 4, 30)) == (409, "already_planned"), "a second plan for the day is refused")
+
+
+def test_concurrent_plans_and_readers(svc):
+    """Several plans asked for at once, with readers hitting the service all the while: one plan
+    is made, the others are refused, and nothing is slow."""
+    big_world(svc, seed=11)
+    stop, slow, reads = threading.Event(), [], []
+
+    def reader(i):
+        while not stop.is_set():
+            path = ("/summary", "/exposures?limit=200", f"/deployments/d{i % 60 + 1}")[i % 3]
+            started = time.time()
+            status = svc.call("GET", path, OPS)[0]
+            reads.append(time.time() - started)
+            if status != 200:
+                slow.append(("status", status))
+            time.sleep(0.005)
+
+    readers = [threading.Thread(target=reader, args=(i,)) for i in range(16)]
+    for thread in readers:
+        thread.start()
+    results = []
+
+    def planner_call(i):
+        started = time.time()
+        results.append((svc.call("POST", "/plans", OPS, {"day": 1, "slots": 1000}, f"p{i}"),
+                        time.time() - started))
+
+    makers = [threading.Thread(target=planner_call, args=(i,)) for i in range(4)]
+    for thread in makers:
+        thread.start()
+    for thread in makers:
+        thread.join()
+    stop.set()
+    for thread in readers:
+        thread.join()
+    statuses = sorted(r[0][0] for r in results)
+    check(statuses == [201, 409, 409, 409], f"one of four plans is made: {statuses}")
+    check(all(code(r[0]) in ((201, None), (409, "already_planned")) for r in results), "the refusals are already_planned")
+    check(max(r[1] for r in results) < 1.0, f"concurrent plans took {max(r[1] for r in results):.2f} s")
+    check(not slow and reads and max(reads) < 0.5, f"reads during plans: {slow[:2]} max {max(reads or [0]):.2f} s")
+
+
+def test_reads_do_not_wait_for_a_plan(_svc):
+    """While a plan is being computed the service still answers (the plan is computed with the
+    lock released)."""
+    direct = Direct()
+    planner = sys.modules["app.planner"]
+    real = planner.make_plan
+
+    def slow_plan(*args):
+        time.sleep(1.0)
+        return real(*args)
+
+    planner.make_plan = slow_plan
+    try:
+        check(direct.call("POST", "/_test/reset", body=fleet())[0] == 204, "reset")
+        direct.call("POST", "/deployments/d1/changes", OPS, {"day": 0, "windows": [0, 1, 2, 3, 4, 5, 6]}, "wd1")
+        relr(direct, "libz", "1.0.0")
+        relr(direct, "libz", "1.2.0")
+        advise(direct, "A1", "libz")
+        scan(direct, "d1", {"libz": "1.0.0"}, 1)
+        box = []
+        maker = threading.Thread(target=lambda: box.append(direct.call(
+            "POST", "/plans", OPS, {"day": 1, "slots": 5}, "slow")))
+        maker.start()
+        time.sleep(0.3)
+        waits = []
+        for _ in range(20):
+            started = time.time()
+            status = direct.call("GET", "/summary", OPS)[0]
+            waits.append(time.time() - started)
+            check(status == 200, "a read during a plan")
+            time.sleep(0.02)
+        check(maker.is_alive(), "the plan was still being made during the reads")
+        check(max(waits) < 0.25, f"a read waited {max(waits):.2f} s for the plan")
+        maker.join()
+        check(box and box[0][0] == 201 and len(box[0][1]["plan"]["upgrades"]) == 1, f"the plan: {box}")
+    finally:
+        planner.make_plan = real
+
+
+def test_plan_follows_changes_made_meanwhile(_svc):
+    """A plan computed while something else changed is not used: it is computed again, so the plan
+    answers for the state it is committed on."""
+    direct = Direct()
+    service = direct.module
+    check(direct.call("POST", "/_test/reset", body=fleet(deployments=4))[0] == 204, "reset")
+    for d in ("d1", "d2", "d3", "d4"):
+        direct.call("POST", f"/deployments/{d}/changes", OPS, {"day": 0, "windows": [0, 1, 2, 3, 4, 5, 6]}, f"w{d}")
+    relr(direct, "libz", "1.0.0")
+    relr(direct, "libz", "1.2.0")
+    advise(direct, "A1", "libz")
+    scan(direct, "d1", {"libz": "1.0.0"}, 1)
+    real, calls, late = service.Service._plan_apart, [], ["d2", "d3", "d4"]
+
+    def changing(self, need):
+        found = real(self, need)
+        calls.append(found)
+        if late:                    # a scan lands after the plan was computed, before it commits
+            scan(direct, late.pop(0), {"libz": "1.0.0"}, 1)
+        return found
+
+    service.Service._plan_apart = changing
+    try:
+        got = direct.call("POST", "/plans", OPS, {"day": 1, "slots": 10}, "moving")
+    finally:
+        service.Service._plan_apart = real
+    check(got[0] == 201, f"plan: {got}")
+    who = sorted(u["deployment_id"] for u in got[1]["plan"]["upgrades"])
+    check(who == ["d1", "d2", "d3", "d4"], f"the plan covers the scans that arrived meanwhile: {who}")
+    check(len(calls) == service.PLAN_TRIES, f"the plan was computed {len(calls)} times, then under the lock")
+    again = direct.call("POST", "/plans", OPS, {"day": 1, "slots": 10}, "moving")
+    check(again == got, "and it replays")
+    check(code(direct.call("POST", "/plans", OPS, {"day": 1, "slots": 10}, "other")) == (409, "already_planned"),
+          "check order at commit: the day is planned")
+    check(code(direct.call("POST", "/plans", "wrong", {"day": 2, "slots": 10}, "x")) == (401, "unauthenticated"),
+          "a bad token is refused before any plan")
+
+
+def test_identical_plans_share_one_computation(_svc):
+    """Four requests for the same plan at once compute it once; one is answered 201, the rest
+    refused as already planned, each by the pipeline at commit."""
+    direct = Direct()
+    service = direct.module
+    check(direct.call("POST", "/_test/reset", body=fleet())[0] == 204, "reset")
+    direct.call("POST", "/deployments/d1/changes", OPS, {"day": 0, "windows": [0, 1, 2, 3, 4, 5, 6]}, "wd1")
+    relr(direct, "libz", "1.0.0")
+    relr(direct, "libz", "1.2.0")
+    advise(direct, "A1", "libz")
+    scan(direct, "d1", {"libz": "1.0.0"}, 1)
+    real, calls = service.Service._fork_plan, []
+
+    def counting(self, need):
+        calls.append(1)
+        time.sleep(0.3)
+        return real(self, need)
+
+    service.Service._fork_plan = counting
+    results = []
+    try:
+        threads = [threading.Thread(target=lambda i=i: results.append(direct.call(
+            "POST", "/plans", OPS, {"day": 1, "slots": 5}, f"same{i}"))) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        service.Service._fork_plan = real
+    check(sorted(r[0] for r in results) == [201, 409, 409, 409], f"statuses {[r[0] for r in results]}")
+    check(len(calls) == 1, f"the plan was computed {len(calls)} times")
+
+
+def test_the_guard_never_changes_a_plan(_svc):
+    """With the guard out of the way a big state's plan is the same plan: it is never reached."""
+    direct = Direct()
+    big_world(direct)
+    state = direct.service.state
+    planner = sys.modules["app.planner"]
+    first = planner.trips[0]
+    shipped = planner.TIME_LIMIT
+    for day, slots in ((1, 1000), (2, 6), (3, 25)):
+        guarded = planner.make_plan(state, day, slots)
+        planner.TIME_LIMIT = 1e9
+        try:
+            free = planner.make_plan(state, day, slots)
+        finally:
+            planner.TIME_LIMIT = shipped
+        check(guarded == free and guarded, f"day {day}: the plan with and without the guard is the same")
+    check(planner.trips[0] == first, "the guard was not reached")
+
+
 def test_dashboard_page(svc):
     conn = http.client.HTTPConnection("127.0.0.1", svc.port, timeout=10)
     conn.request("GET", "/dashboard")
@@ -1244,7 +1500,7 @@ def main():
     svc = Service()
     try:
         for name, func in list(globals().items()):
-            if name.startswith("test_"):
+            if name.startswith("test_") and (len(sys.argv) < 2 or name in sys.argv[1:]):
                 before = len(FAILS)
                 func(svc)
                 print(("ok   " if len(FAILS) == before else "FAIL ") + name, flush=True)

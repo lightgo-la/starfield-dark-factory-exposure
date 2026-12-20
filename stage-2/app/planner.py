@@ -85,6 +85,245 @@ def _named(key: str) -> dict:
     return {"ecosystem": ecosystem, "package": package}
 
 
+
+
+# ---- the improved planner ---------------------------------------------------------------------
+
+import heapq
+from bisect import bisect_left, bisect_right
+
+HORIZON_DAYS = 5        # least number of days an exposure is counted as staying open if not closed today
+
+
+def deferral_days(deployment, day: int) -> int:
+    """Days until `deployment` may next be upgraded after `day` (in a window and not frozen): how
+    long an exposure it holds stays open if it is not closed today."""
+    for step in range(1, 15):
+        if can_upgrade(deployment, day + step):
+            return step
+    return 15
+
+
+def span_weight(base: int, exploited: bool, fix_by: int, day: int, days: int) -> int:
+    """Weight over the `days` days from `day` of an exposure with weight `base` = criticality x
+    severity: ten times as much if its advisory is exploited, five times as much from the day
+    after `fix_by` on."""
+    late = max(0, day + days - max(day, fix_by + 1))
+    return base * (EXPLOITED_FACTOR if exploited else 1) * (days + (OVERDUE_FACTOR - 1) * late)
+
+
+class Releases:
+    """The released, not yanked versions of each package and the advisory boundaries among them,
+    gathered once per plan."""
+
+    def __init__(self, state: State):
+        self.state = state
+        self.listed: dict[str, tuple] = {}
+        self.bounds: dict[str, list] = {}
+        self.cover: dict[tuple, list] = {}
+
+    def versions(self, key: str) -> tuple:
+        """(order keys, texts) of the usable releases of `key`, oldest first."""
+        found = self.listed.get(key)
+        if found is None:
+            state = self.state
+            gone = state.yanked.get(key, ())
+            keys = [k for k in state.rel_keys.get(key, ()) if k not in gone]
+            texts = [t for k, t in zip(state.rel_keys.get(key, ()), state.rel_texts.get(key, ()))
+                     if k not in gone]
+            found = self.listed[key] = (keys, texts)
+        return found
+
+    def candidates(self, key: str, running: tuple) -> list:
+        """Usable releases newer than `running` worth considering: coverage by advisories only
+        changes at a range boundary, so the first release at or after each boundary, the oldest
+        newer release and the newest release stand for all the others. (order key, text)."""
+        keys, texts = self.versions(key)
+        first = bisect_right(keys, running)
+        if first >= len(keys):
+            return []
+        bounds = self.bounds.get(key)
+        if bounds is None:
+            found = set()
+            for advisory in self.state.by_package.get(key, ()):
+                for low, high in advisory.parsed:
+                    if low is not None:
+                        found.add(low)
+                    if high is not None:
+                        found.add(high)
+            bounds = self.bounds[key] = sorted(found)
+        picks = {first, len(keys) - 1}
+        for bound in bounds:
+            at = bisect_left(keys, bound)
+            if first <= at < len(keys):
+                picks.add(at)
+        return [(keys[at], texts[at]) for at in sorted(picks)]
+
+    def covering(self, key: str, at: tuple) -> dict:
+        """The advisories of `key` whose ranges hold the version `at`, by id."""
+        found = self.cover.get((key, at))
+        if found is None:
+            found = self.cover[(key, at)] = {
+                a.advisory_id: a for a in self.state.by_package.get(key, ()) if inside(at, a.parsed)}
+        return found
+
+
+def make_plan_improved(state: State, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    """The upgrades of the plan for `day` (rules 3 and 4 of §1, stage-2 "Plans").
+
+    For every deployment that may be upgraded today and every package it runs with open
+    exposures, each usable newer version is valued by the weight of the package's exposures it
+    closes net of the weight of the exposures it would open to other advisories, counted over the
+    days they stay open if not closed today (until the deployment may next be upgraded, at least
+    `HORIZON_DAYS`), with the fivefold weight from the day after fix-by on. A `plain` upgrade is
+    a slot of its own; upgrades of another package to one version share one, so that a slot is
+    valued by the sum of the values of the deployments it serves. Slots are filled greedily by
+    value, then, if some remain, with whatever closes an exposure at all (rule 4)."""
+    if slots <= 0:
+        return []
+    releases = Releases(state)
+    pairs: dict[tuple, dict] = {}       # (deployment_id, key) -> {version order key: value}
+    texts: dict[tuple, str] = {}        # (key, order key) -> release text
+    for deployment_id in state.dep_order:
+        deployment = state.deployments[deployment_id]
+        if not deployment.exposures or not can_upgrade(deployment, day):
+            continue
+        criticality = deployment.criticality
+        days = max(deferral_days(deployment, day), HORIZON_DAYS)
+        by_package: dict[str, dict] = {}
+        for advisory_id, exposure in deployment.exposures.items():
+            advisory = state.advisories[advisory_id]
+            exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
+            by_package.setdefault(exposure["package"], {})[advisory_id] = span_weight(
+                criticality * advisory.severity, exploited, exposure["fix_by"], day, days)
+        for key, open_weights in by_package.items():
+            running = vkey(key, deployment.packages[key])
+            values: dict[tuple, int] = {}
+            for at, text in releases.candidates(key, running):
+                holding = releases.covering(key, at)
+                closed = [w for a, w in open_weights.items() if a not in holding]
+                if not closed:
+                    continue
+                opened = 0
+                for advisory_id, advisory in holding.items():
+                    if advisory_id not in open_weights:
+                        exploited = (advisory.exploited_day is not None
+                                     and advisory.exploited_day <= day)
+                        opened += (criticality * advisory.severity * days
+                                   * (EXPLOITED_FACTOR if exploited else 1))
+                values[at] = sum(closed) - opened
+                texts[(key, at)] = text
+            if values:
+                pairs[(deployment_id, key)] = {"values": values, "running": running,
+                                               "open": open_weights, "days": days,
+                                               "criticality": criticality}
+
+    def value_at(pair: dict, key: str, at: tuple):
+        """The value of moving `pair` to `at` (any usable newer release), or None if it closes
+        nothing."""
+        found = pair["values"].get(at)
+        if found is not None or at <= pair["running"]:
+            return found
+        holding = releases.covering(key, at)
+        closed = [w for a, w in pair["open"].items() if a not in holding]
+        if not closed:
+            return None
+        opened = 0
+        for advisory_id, advisory in holding.items():
+            if advisory_id not in pair["open"]:
+                exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
+                opened += (pair["criticality"] * advisory.severity * pair["days"]
+                           * (EXPLOITED_FACTOR if exploited else 1))
+        pair["values"][at] = sum(closed) - opened
+        return pair["values"][at]
+
+    # the versions each shared package may be moved to together
+    members: dict[str, dict[tuple, list]] = {}      # key -> {version: [pair ids]}
+    for (deployment_id, key), pair in pairs.items():
+        if ecosystem_part(key) == "plain":
+            continue
+        for at in {a for a in pair["values"]}:
+            members.setdefault(key, {}).setdefault(at, []).append((deployment_id, key))
+    for key, versions in members.items():       # every pair may join any version it can close
+        everyone = [p for p in pairs if p[1] == key]
+        for at in versions:
+            versions[at] = [p for p in everyone if value_at(pairs[p], key, at) is not None]
+
+    taken = Slots(slots)
+    chosen: dict[tuple, tuple] = {}     # pair id -> version order key
+    order: list[tuple] = []
+
+    def assign(pair_id: tuple, at: tuple) -> None:
+        chosen[pair_id] = at
+        order.append(pair_id)
+
+    def newest(pair: dict):
+        best = max(pair["values"].items(), key=lambda item: (item[1], item[0]))
+        return best
+
+    # phase 1: positive value, best first; a heap of items whose values only fall
+    heap: list = []
+    for (deployment_id, key), pair in pairs.items():
+        if ecosystem_part(key) == "plain":
+            at, value = newest(pair)
+            if value > 0:
+                heap.append((-value, 0, key, deployment_id, at, None))
+    for key, versions in members.items():
+        for at, ids in versions.items():
+            total = sum(max(0, value_at(pairs[p], key, at)) for p in ids)
+            if total > 0:
+                heap.append((-total, 1, key, "", at, None))
+    heapq.heapify(heap)
+    while heap and taken.used < slots:
+        negative, kind, key, deployment_id, at, _ = heapq.heappop(heap)
+        if kind == 0:
+            if (deployment_id, key) in chosen:
+                continue
+            taken.take(key, at)
+            assign((deployment_id, key), at)
+            continue
+        ids = [p for p in members[key][at] if p not in chosen]
+        total = sum(max(0, value_at(pairs[p], key, at)) for p in ids)
+        if total <= 0:
+            continue
+        if total < -negative:
+            heapq.heappush(heap, (-total, 1, key, "", at, None))
+            continue
+        taken.take(key, at)
+        for p in ids:
+            if value_at(pairs[p], key, at) > 0:
+                assign(p, at)
+
+    # phase 2 (rule 4): slots left, so everything that closes an exposure is taken
+    if taken.used < slots:
+        rest = sorted((-newest(pair)[1], deployment_id, key)
+                      for (deployment_id, key), pair in pairs.items()
+                      if (deployment_id, key) not in chosen)
+        for _, deployment_id, key in rest:
+            pair = pairs[(deployment_id, key)]
+            joined = None
+            if ecosystem_part(key) != "plain":
+                for shared_key, at in taken.shared:
+                    if shared_key == key and value_at(pair, key, at) is not None and (
+                            joined is None or (value_at(pair, key, at), at) > joined[:2]):
+                        joined = (value_at(pair, key, at), at)
+            if joined is not None:
+                assign((deployment_id, key), joined[1])
+            elif taken.used < slots:
+                at = newest(pair)[0]
+                taken.take(key, at)
+                assign((deployment_id, key), at)
+
+    return [{"deployment_id": deployment_id, **_named(key), "version": texts[(key, at)]
+             if (key, at) in texts else _text(state, key, at)}
+            for (deployment_id, key), at in ((p, chosen[p]) for p in order)]
+
+
+def _text(state: State, key: str, at: tuple) -> str:
+    """The text a version was released as."""
+    return state.release_text(key, at)
+
+
 def make_plan(state: State, day: int, slots: int) -> list[dict]:
     """The upgrades of the plan for `day`."""
-    return plan_baseline(state, day, slots)
+    return make_plan_improved(state, day, slots)

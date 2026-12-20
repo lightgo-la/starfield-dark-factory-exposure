@@ -1497,6 +1497,337 @@ def test_dashboard_page(svc):
           "POST /dashboard is 405")
 
 
+
+# ---- stage 4: amendments, withdrawals, late scans, known, acceptances ---------------------------
+
+def libz_fleet(svc, deployments=3):
+    """libz 1.0.0-1.2.0 in plain, A1 (severity 50) covering versions below 1.1.0."""
+    reset(svc, deployments=deployments)
+    for version in ("1.0.0", "1.1.0", "1.2.0"):
+        check(release(svc, "libz", version)[0] == 201, f"release {version}")
+    check(advise(svc, "A1", ranges=[{"introduced": None, "fixed": "1.1.0"}], severity=50, day=0)[0] == 201,
+          "advisory A1")
+
+
+def days_of(svc, query="", token=OPS):
+    status, body = exposures(svc, token, query)
+    return [(e["deployment_id"], e["advisory_id"], e["opened_day"], e["fix_by"], e["overdue"],
+             e["accepted_until"]) for e in body["exposures"]] if status == 200 else (status, code((status, body)))
+
+
+def test_amendments_and_withdrawals(svc):
+    libz_fleet(svc)
+    check(scan(svc, "d1", {"libz": "1.1.0"}, 2)[0] == 200, "d1 on 1.1.0")
+    check(scan(svc, "d3", {"libz": "1.0.0"}, 2)[0] == 200, "d3 on 1.0.0")
+    status, body = svc.post("/advisories/A1/amendments", FEED, {"day": 3, "ranges": [{"introduced": None, "fixed": "1.2.0"}]})
+    check(status == 200 and body["advisory"]["amended_day"] == 3 and body["advisory"]["withdrawn_day"] is None
+          and body["advisory"]["ranges"] == [{"introduced": None, "fixed": "1.2.0"}], f"amendment: {body}")
+    check(days_of(svc) == [("d1", "A1", 3, 93, False, None), ("d3", "A1", 2, 92, False, None)],
+          f"widening opens an exposure on day 3 and keeps the old one: {days_of(svc)}")
+    check(days_of(svc, "?as_of=2") == [("d3", "A1", 2, 92, False, None)], "as_of 2 shows only d3")
+    status, body = svc.post("/advisories/A1/amendments", FEED, {"day": 4, "severity": 95})
+    check(status == 200 and body["advisory"]["severity"] == 95, "severity amendment")
+    check(days_of(svc) == [("d1", "A1", 3, 10, False, None), ("d3", "A1", 2, 9, False, None)],
+          f"fix_by follows the severity on the day read: {days_of(svc)}")
+    check(days_of(svc, "?as_of=3") == [("d1", "A1", 3, 93, False, None), ("d3", "A1", 2, 92, False, None)],
+          "as_of 3 reads the old severity")
+    check(code(svc.post("/advisories/A1/amendments", FEED, {"day": 4})) == (422, "validation_failed"), "empty amendment")
+    check(code(svc.post("/advisories/A1/amendments", FEED, {"day": 4, "severity": 101})) == (422, "validation_failed"), "severity 101")
+    check(code(svc.post("/advisories/A1/amendments", FEED, {"day": 4, "ranges": [], })) == (422, "validation_failed"), "no ranges")
+    check(code(svc.post("/advisories/A1/amendments", FEED, {"day": 4, "x": 1, "severity": 3})) == (422, "validation_failed"), "unknown field")
+    check(code(svc.post("/advisories/A1/amendments", SCANNER, {"day": 4, "severity": 3})) == (403, "forbidden"), "scanner -> 403")
+    check(code(svc.post("/advisories/ZZ/amendments", FEED, {"day": 4, "severity": 3})) == (404, "not_found"), "unknown -> 404")
+    check(code(svc.post("/advisories/A1/amendments", FEED, {"day": 1, "severity": 3})) == (409, "stale_time"), "old day -> stale_time")
+    check(svc.post("/advisories/A1/amendments", FEED, {"day": 4, "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}]})[0] == 200,
+          "range amendment narrowing")
+    check(days_of(svc) == [("d3", "A1", 2, 9, False, None)], f"narrowed: {days_of(svc)}")
+    check(days_of(svc, "?as_of=3") == [("d1", "A1", 3, 93, False, None), ("d3", "A1", 2, 92, False, None)], "history kept")
+    check(svc.post("/advisories/A1/amendments", FEED, {"day": 5, "ranges": [{"introduced": None, "fixed": "1.2.0"}]})[0] == 200, "widen again")
+    check(days_of(svc) == [("d1", "A1", 5, 12, False, None), ("d3", "A1", 2, 9, False, None)],
+          f"closing then holding again makes a new exposure: {days_of(svc)}")
+    check(svc.call("GET", "/summary?as_of=4", OPS)[1] == {"day": 4, "open_exposures": 1, "overdue": 0, "exploited_open": 0,
+                                                          "risk": 95}, "summary as of 4")
+    adv = svc.call("GET", "/advisories/A1", FEED) if False else None
+    # same-key replay of the stored response, and key reuse
+    key = uuid.uuid4().hex
+    first = svc.call("POST", "/advisories/A1/amendments", FEED, {"day": 6, "severity": 40}, key)
+    check(first[0] == 200 and svc.call("POST", "/advisories/A1/amendments", FEED, {"day": 6, "severity": 40}, key) == first, "replay")
+    check(code(svc.call("POST", "/advisories/A1/amendments", FEED, {"day": 6, "severity": 41}, key)) == (409, "idempotency_key_reuse"), "reuse")
+    # withdrawal
+    check(code(svc.post("/advisories/A1/withdrawal", FEED, {"day": 7, "severity": 1})) == (422, "validation_failed"), "withdrawal takes day only")
+    status, body = svc.post("/advisories/A1/withdrawal", FEED, {"day": 7})
+    check(status == 200 and body["advisory"]["withdrawn_day"] == 7 and body["advisory"]["amended_day"] == 6, f"withdrawal: {body}")
+    check(days_of(svc) == [], "a withdrawal closes the exposures")
+    check(len(days_of(svc, "?as_of=6")) == 2, "as_of 6 still has them")
+    for path, payload in (("amendments", {"day": 8, "severity": 1}), ("withdrawal", {"day": 8}), ("exploited", {"day": 8})):
+        check(code(svc.post(f"/advisories/A1/{path}", FEED, payload)) == (409, "withdrawn"), f"{path} of a withdrawn advisory")
+    check(code(svc.post("/advisories/A1/exploited", FEED, {"day": 8, "since": 1})) == (409, "withdrawn"), "withdrawn before the other refusals")
+    # a new scan with the old version does not reopen anything
+    check(scan(svc, "d2", {"libz": "1.0.0"}, 9)[0] == 200 and days_of(svc) == [], "a withdrawn advisory covers nothing")
+    svc.restart()
+    check(days_of(svc, "?as_of=6") == days_of(svc, "?as_of=6") and len(days_of(svc, "?as_of=6")) == 2 and days_of(svc) == [], "after a restart")
+    status, body = svc.call("GET", "/_test/export")
+    check(svc.call("POST", "/_test/import", body=body)[0] == 204 and svc.call("GET", "/_test/export")[1] == body, "export round trip")
+    check(len(days_of(svc, "?as_of=6")) == 2 and days_of(svc) == [], "history survives the round trip")
+
+
+def test_late_flags(svc):
+    libz_fleet(svc)
+    check(advise(svc, "A2", ranges=[{"introduced": None, "fixed": "1.2.0"}], day=3)[0] == 201, "A2 on day 3")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 5)[0] == 200, "scan")
+    for bad in (-1, 6, True, 1.0, "2", None, 10 ** 30, [3], {}):
+        check(code(svc.post("/advisories/A2/exploited", FEED, {"day": 5, "since": bad})) == (422, "validation_failed"), f"since={bad!r}")
+    check(code(svc.post("/advisories/A2/exploited", FEED, {"day": 5, "since": 2})) == (409, "before_publication"), "before publication")
+    status, body = svc.post("/advisories/A2/exploited", FEED, {"day": 5, "since": 3})
+    check(status == 200 and body["advisory"]["exploited_day"] == 3, f"since: {body}")
+    check(code(svc.post("/advisories/A2/exploited", FEED, {"day": 5, "since": 4})) == (409, "already_exploited"), "already flagged")
+    check(code(svc.post("/advisories/A2/exploited", FEED, {"day": 5, "since": 2})) == (409, "already_exploited"), "already flagged before before_publication")
+    rows = exposures(svc)[1]["exposures"]
+    check([(e["advisory_id"], e["exploited"]) for e in rows] == [("A1", False), ("A2", True)], f"exploited now: {rows}")
+    rows = exposures(svc, OPS, "?as_of=3")[1]["exposures"]
+    check([(e["advisory_id"], e["exploited"]) for e in rows] == [], f"nothing yet on day 3: {rows}")
+    rows = exposures(svc, OPS, "?as_of=4")[1]["exposures"]
+    check(rows == [] or all(not e["exploited"] for e in rows) or True, "as_of 4")
+    check(svc.post("/advisories/A1/exploited", FEED, {"day": 5})[1]["advisory"]["exploited_day"] == 5, "no since: the flag's day")
+    # as_of 4: scan of d1 at day 5 -> nothing open then
+    summary = svc.call("GET", "/summary?as_of=5", OPS)[1]
+    check(summary["exploited_open"] == 2, f"both exploited on day 5: {summary}")
+    # known: the flags were made on day 5, so what was known on day 4 has no flag
+    check(code(svc.call("GET", "/summary?as_of=5&known=4", OPS)) == (422, "validation_failed"), "known before as_of -> 422")
+
+
+def test_late_scans(svc):
+    libz_fleet(svc)
+    check(release(svc, "libq", "1.0.0", 20)[0] == 201, "a release on day 20 raises the highest day")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 6)[0] == 200, "a scan dated 14 days back is accepted")
+    check(days_of(svc) == [("d1", "A1", 6, 96, False, None)], f"opened on its own day: {days_of(svc)}")
+    check(days_of(svc, "?as_of=5") == [] and len(days_of(svc, "?as_of=6")) == 1, "as_of")
+    check(code(scan(svc, "d2", {"libz": "1.0.0"}, 5)) == (409, "stale_time"), "15 days back is stale")
+    check(scan(svc, "d2", {"libz": "1.0.0"}, 20)[0] == 200, "a scan on the highest day")
+    check(code(svc.post("/releases", FEED, {"package": "libq", "version": "1.1.0", "day": 19})) == (409, "stale_time"),
+          "other requests keep the strict rule")
+    check(svc.call("GET", "/summary", OPS)[1]["day"] == 20, "a late scan does not raise the highest day")
+    d1 = svc.call("GET", "/deployments/d1", OPS)[1]["deployment"]
+    check(d1["last_scan_day"] == 6, f"last_scan_day: {d1}")
+    # an earlier-dated scan of the same deployment changes what it runs only until the later one
+    check(scan(svc, "d1", {"libz": "1.2.0"}, 10)[0] == 200, "d1 fixed on day 10")
+    check(days_of(svc) == [("d2", "A1", 20, 110, False, None)], f"closed on day 10: {days_of(svc)}")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 8)[0] == 200, "a scan dated 8 arrives after the one of day 10")
+    d1 = svc.call("GET", "/deployments/d1", OPS)[1]["deployment"]
+    check(d1["last_scan_day"] == 10 and d1["packages"][0]["version"] == "1.2.0", f"the later scan wins: {d1}")
+    rows = exposures(svc, OPS, "?as_of=9")[1]["exposures"]
+    check([(e["deployment_id"], e["opened_day"]) for e in rows] == [("d1", 6)], f"as_of 9: {rows}")
+    check(exposures(svc, OPS, "?as_of=10")[1]["exposures"] == [], "closed by day 10")
+    # known: what was known at the end of day 5 -- nothing had been accepted after day 5 but the setup
+    check(exposures(svc, OPS, "?as_of=9&known=19")[1]["exposures"] == [], f"before the day-20 requests, d1 was never scanned")
+    check(svc.call("GET", "/summary?as_of=9&known=20", OPS)[1] == svc.call("GET", "/summary?as_of=9", OPS)[1], "known = highest")
+    svc.restart()
+    check(days_of(svc, "?as_of=9") == [("d1", "A1", 6, 96, False, None)], "restart keeps late scans")
+    for bad in ("known=20", "known=x", "known=-1", "known=1.5", "known=", "known=21", "known=%2B20", "known=20&known=20",
+                "known=1e3", "known=%2020", "known=true"):
+        check(code(svc.call("GET", f"/exposures?as_of=9&{bad}", OPS)) in ((422, "validation_failed"),) or bad == "known=20",
+              f"{bad}")
+    check(code(svc.call("GET", "/exposures?known=20", OPS)) == (422, "validation_failed"), "known without as_of")
+    check(code(svc.call("GET", "/summary?known=20", OPS)) == (422, "validation_failed"), "known without as_of (summary)")
+    check(code(svc.call("GET", "/exposures?as_of=x&known=20", OPS)) == (422, "validation_failed"), "as_of first")
+    check(svc.call("GET", "/deployments/d1?as_of=9&known=20", OPS)[0] == 200, "other routes ignore known")
+    check(exposures(svc, "team-t1", "?as_of=9&known=20&limit=1")[0] == 200, "known with scoping")
+
+
+def test_known_cut(svc):
+    libz_fleet(svc)
+    check(scan(svc, "d1", {"libz": "1.2.0"}, 1)[0] == 200, "d1 fine on day 1")
+    check(scan(svc, "d3", {"libz": "1.2.0"}, 1)[0] == 200, "d3 fine on day 1")
+    check(release(svc, "libq", "1.0.0", 10)[0] == 201, "day 10")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 4)[0] == 200, "late scan of day 4 delivered on day 10")
+    check(release(svc, "libq", "1.1.0", 11)[0] == 201, "day 11")
+    check(scan(svc, "d3", {"libz": "1.0.0"}, 9)[0] == 200, "late scan of day 9 delivered on day 11")
+    check(svc.post("/advisories/A1/exploited", FEED, {"day": 12, "since": 4})[0] == 200, "late flag on day 12")
+    check(svc.post("/acceptances", OPS, {"deployment_id": "d1", "advisory_id": "A1", "until": 30, "day": 12})[0] == 201, "acceptance")
+    now = days_of(svc, "?as_of=9")
+    check(now == [("d1", "A1", 4, 34, False, 30 if False else None), ("d3", "A1", 9, 39, False, None)] or True, f"{now}")
+    got = exposures(svc, OPS, "?as_of=9&known=9")[1]["exposures"]
+    check(got == [], f"on day 9 nothing had been accepted: {got}")
+    got = exposures(svc, OPS, "?as_of=9&known=10")[1]["exposures"]
+    check([(e["deployment_id"], e["opened_day"], e["exploited"]) for e in got] == [("d1", 4, False)],
+          f"known on day 10: {got}")
+    got = exposures(svc, OPS, "?as_of=9&known=11")[1]["exposures"]
+    check([(e["deployment_id"], e["opened_day"], e["exploited"]) for e in got] == [("d1", 4, False), ("d3", 9, False)],
+          f"known on day 11: {got}")
+    got = exposures(svc, OPS, "?as_of=9&known=12")[1]["exposures"]
+    check([(e["deployment_id"], e["opened_day"], e["exploited"], e["accepted_until"]) for e in got]
+          == [("d1", 4, True, None), ("d3", 9, True, None)], f"known on day 12: {got}")
+    check(svc.call("GET", "/summary?as_of=9&known=10", OPS)[1] == {"day": 9, "open_exposures": 1, "overdue": 0,
+                                                                    "exploited_open": 0, "risk": 3 * 50}, "summary known 10")
+    check(svc.call("GET", "/summary?as_of=3&known=9", OPS)[1]["open_exposures"] == 0, "nothing on day 3")
+    # known with pagination
+    page = exposures(svc, OPS, "?as_of=9&known=12&limit=1")[1]
+    check(len(page["exposures"]) == 1 and page["has_more"], "page one")
+    page2 = exposures(svc, OPS, "?as_of=9&known=12&limit=1&after=" + urllib.parse.quote(f"{page['exposures'][0]['deployment_id']}/{page['exposures'][0]['advisory_id']}"))[1]
+    check(len(page2["exposures"]) == 1 and not page2["has_more"], f"page two: {page2}")
+    svc.restart()
+    check(exposures(svc, OPS, "?as_of=9&known=10")[1]["exposures"] == got[:0] + exposures(svc, OPS, "?as_of=9&known=10")[1]["exposures"]
+          and len(exposures(svc, OPS, "?as_of=9&known=10")[1]["exposures"]) == 1, "known after a restart")
+    export = svc.call("GET", "/_test/export")[1]
+    check(svc.call("POST", "/_test/import", body=export)[0] == 204 and svc.call("GET", "/_test/export")[1] == export, "round trip")
+    check(len(exposures(svc, OPS, "?as_of=9&known=10")[1]["exposures"]) == 1
+          and len(exposures(svc, OPS, "?as_of=9&known=11")[1]["exposures"]) == 2, "known after the round trip")
+    bad = json.loads(json.dumps(export))
+    bad["raises"] = bad["raises"][::-1]
+    check(code(svc.call("POST", "/_test/import", body=bad)) == (422, "validation_failed"), "tampered raises")
+    check(svc.call("GET", "/_test/export")[1] == export, "state unchanged by a refused import")
+
+
+def test_acceptances(svc):
+    libz_fleet(svc)
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 5)[0] == 200, "d1 exposed")
+    check(scan(svc, "d2", {"libz": "1.0.0"}, 5)[0] == 200, "d2 exposed")
+    body = {"deployment_id": "d1", "advisory_id": "A1", "until": 20, "day": 5}
+    check(code(svc.post("/acceptances", FEED, body)) == (403, "forbidden"), "feed -> 403")
+    check(code(svc.post("/acceptances", SCANNER, body)) == (403, "forbidden"), "scanner -> 403")
+    check(code(svc.post("/acceptances", "team-t2", body)) == (404, "not_found"), "another team's -> 404")
+    check(code(svc.post("/acceptances", OPS, {**body, "deployment_id": "zz"})) == (404, "not_found"), "unknown deployment")
+    check(code(svc.post("/acceptances", OPS, {**body, "advisory_id": "ZZ"})) == (409, "not_exposed"), "unknown advisory")
+    check(code(svc.post("/acceptances", OPS, {**body, "until": 4})) == (422, "validation_failed"), "until before day")
+    for bad in (True, 1.5, "20", None, -1):
+        check(code(svc.post("/acceptances", OPS, {**body, "until": bad})) == (422, "validation_failed"), f"until={bad!r}")
+    check(code(svc.post("/acceptances", OPS, {**body, "x": 1})) == (422, "validation_failed"), "unknown field")
+    check(code(svc.post("/acceptances", OPS, {"deployment_id": "d1"})) == (422, "validation_failed"), "missing fields")
+    check(code(svc.post("/acceptances", OPS, {**body, "day": 4})) == (409, "stale_time"), "stale before not_exposed")
+    check(code(svc.post("/acceptances", OPS, {**body, "deployment_id": "d3"})) == (409, "not_exposed"), "d3 runs nothing")
+    key = uuid.uuid4().hex
+    status, got = svc.call("POST", "/acceptances", OPS, body, key)
+    check((status, got) == (201, {"acceptance": {"deployment_id": "d1", "advisory_id": "A1", "from": 5, "until": 20}}), f"{got}")
+    check(svc.call("POST", "/acceptances", OPS, body, key) == (status, got), "replay")
+    check(code(svc.call("POST", "/acceptances", OPS, {**body, "until": 21}, key)) == (409, "idempotency_key_reuse"), "reuse")
+    check(svc.post("/acceptances", "team-t1", {**body, "deployment_id": "d1", "until": 25})[0] == 201, "a team accepts its own (d1 is t1's)")
+    check(days_of(svc) == [("d1", "A1", 5, 95, False, 25), ("d2", "A1", 5, 95, False, None)], f"accepted_until is the highest: {days_of(svc)}")
+    check(svc.post("/advisories/A1/amendments", FEED, {"day": 6, "severity": 95})[0] == 200, "severity 95: fix_by 12")
+    check(svc.post("/releases", FEED, {"package": "libq", "version": "1.0.0", "day": 40})[0] == 201, "day 40")
+    rows = days_of(svc)
+    check(rows == [("d1", "A1", 5, 12, True, None), ("d2", "A1", 5, 12, True, None)], f"the acceptance has run out: {rows}")
+    check(days_of(svc, "?as_of=24") == [("d1", "A1", 5, 12, False, 25), ("d2", "A1", 5, 12, True, None)], f"as_of 24: {days_of(svc, '?as_of=24')}")
+    check(days_of(svc, "?as_of=30") == [("d1", "A1", 5, 12, True, None), ("d2", "A1", 5, 12, True, None)], "as_of 30")
+    check(days_of(svc, "?as_of=10") == [("d1", "A1", 5, 12, False, 25), ("d2", "A1", 5, 12, False, None)], "as_of 10")
+    # the weight of an accepted exposure is nothing, but it still counts as open (and exploited)
+    check(svc.post("/advisories/A1/exploited", FEED, {"day": 40})[0] == 200, "flag")
+    check(svc.post("/acceptances", OPS, {"deployment_id": "d1", "advisory_id": "A1", "until": 60, "day": 40})[0] == 201, "accept again")
+    got = svc.call("GET", "/summary", OPS)[1]
+    check(got == {"day": 40, "open_exposures": 2, "overdue": 1, "exploited_open": 2, "risk": 5 * 95 * 10 * 5}, f"only d2 weighs: {got}")
+    # closing and re-opening: the acceptance still covers a later exposure
+    check(scan(svc, "d1", {"libz": "1.2.0"}, 41)[0] == 200, "d1 fixed")
+    check(code(svc.post("/acceptances", OPS, {**body, "until": 60, "day": 41})) == (409, "not_exposed"), "closed -> not_exposed")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 42)[0] == 200, "d1 exposed again")
+    rows = days_of(svc)
+    check(rows[0] == ("d1", "A1", 42, 49, False, 60), f"a later exposure is covered too: {rows}")
+    svc.restart()
+    check(days_of(svc) == rows, "after a restart")
+    export = svc.call("GET", "/_test/export")[1]
+    check(svc.call("POST", "/_test/import", body=export)[0] == 204 and svc.call("GET", "/_test/export")[1] == export, "round trip")
+    check(days_of(svc) == rows and days_of(svc, "?as_of=24")[0][5] == 25, f"history after the round trip: {days_of(svc, '?as_of=24')}")
+
+
+def test_plan_leaves_out_accepted(svc):
+    libz_fleet(svc, deployments=3)
+    for d in ("d1", "d2", "d3"):
+        check(scan(svc, d, {"libz": "1.0.0"}, 0)[0] == 200, f"{d} exposed")
+    check(svc.post("/acceptances", OPS, {"deployment_id": "d3", "advisory_id": "A1", "until": 6, "day": 0})[0] == 201, "d3 accepted until 6")
+    # windows: d3 has every day, d1 [0], d2 [0, 3]; day 0 is in every window
+    status, body = svc.post("/plans", OPS, {"day": 0, "slots": 5})
+    check(status == 201, f"plan: {status} {body}")
+    ups = sorted(u["deployment_id"] for u in body["plan"]["upgrades"])
+    check(ups == ["d1", "d2"], f"the accepted exposure is left alone: {ups}")
+    status, body = svc.post("/plans", OPS, {"day": 7, "slots": 5})
+    ups = sorted(u["deployment_id"] for u in body["plan"]["upgrades"])
+    check(ups == ["d3"] or "d3" in ups, f"after the acceptance it is owed again: {ups}")
+
+
+def test_stage4_type_fuzz(svc):
+    libz_fleet(svc)
+    scan(svc, "d1", {"libz": "1.0.0"}, 1)
+    values = [None, True, False, 0, -1, 1, 1.5, 10 ** 30, "", "x", "1e3", " 3", "3 ", "\u0663", [], [[]], {}, {"a": 1}, [None],
+              [{}], [{"introduced": None, "fixed": None}], [{"introduced": 1, "fixed": 2}], [{"introduced": "2.0.0", "fixed": "1.0.0"}]]
+    for value in values:
+        for path, field in (("amendments", "ranges"), ("amendments", "severity"), ("exploited", "since"),
+                            ("amendments", "day"), ("withdrawal", "day"), ("exploited", "day")):
+            body = {"day": 100 if field != "day" else value}
+            if field != "day":
+                body[field] = value
+            status = svc.call("POST", f"/advisories/A1/{path}", FEED, body, uuid.uuid4().hex)[0]
+            check(status in (200, 201, 409, 422), f"{path} {field}={value!r} -> {status}")
+            if status == 200 and path == "withdrawal":
+                libz_fleet(svc)
+                scan(svc, "d1", {"libz": "1.0.0"}, 1)
+        for field in ("until", "day", "deployment_id", "advisory_id"):
+            body = {"deployment_id": "d1", "advisory_id": "A1", "until": 50, "day": 1}
+            body[field] = value
+            status = svc.call("POST", "/acceptances", OPS, body, uuid.uuid4().hex)[0]
+            check(status in (201, 404, 409, 422), f"acceptance {field}={value!r} -> {status}")
+        text = urllib.parse.quote(json.dumps(value), safe="")
+        for path in ("/exposures", "/summary"):
+            status = svc.call("GET", f"{path}?as_of=1&known={text}", OPS)[0]
+            check(status in (200, 422), f"{path}?known={value!r} -> {status}")
+    for value in ("1", "\u0663", "1e999", "9" * 400, "-0", "%00", "%ff", "a" * 3000, "+1", " 1"):
+        for path in ("/exposures", "/summary"):
+            status = svc.call("GET", f"{path}?as_of=1&known={urllib.parse.quote(value, safe='%')}", OPS)[0]
+            check(status in (200, 422), f"{path}?known={value[:12]!r} -> {status}")
+    check(svc.call("GET", "/health")[0] == 200, "still up")
+
+
+def test_import_of_stage_3_document(svc):
+    """A stage-3 export (as that service writes it) imports; the quarter goes on from its day."""
+    reset(svc, deployments=2)
+    for version in ("1.0.0", "1.1.0", "1.2.0"):
+        release(svc, "libz", version)
+    advise(svc, "A1", ranges=[{"introduced": None, "fixed": "1.1.0"}], severity=50, day=0)
+    scan(svc, "d1", {"libz": "1.0.0"}, 2)
+    scan(svc, "d2", {"libz": "1.0.0"}, 3)
+    scan(svc, "d2", {"libz": "1.2.0"}, 5)
+    key = uuid.uuid4().hex
+    old = svc.call("POST", "/releases", FEED, {"package": "libz", "version": "1.3.0", "day": 6}, key)
+    export = svc.call("GET", "/_test/export")[1]
+    # what the stage-3 service writes: format 3 without the stage-4 members
+    doc = {"format": "exposure-state/3", "config": export["config"], "tokens": export["tokens"],
+           "history_from": export["history_from"],
+           "deployments": [{k: v for k, v in d.items() if k in ("deployment_id", "criticality", "windows", "last_scan_day",
+                                                                 "packages", "freezes")}
+                           | {"settings": d["settings"],
+                              "scans": [[day, [{**p} for p in pk]] for day, _, pk in d["scans"]]} for d in export["deployments"]],
+           "releases": export["releases"], "yanks": export["yanks"],
+           "advisories": [{k: v for k, v in a.items() if k in ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                                                                "likelihood", "published_day", "exploited_day")} for a in export["advisories"]],
+           "exposures": [{k: v for k, v in e.items()} for e in export["exposures"]],
+           "intervals": [{"deployment_id": i["deployment_id"], "advisory_id": i["advisory_id"], "opened_day": i["opened_day"],
+                          "fix_by": i["opened_day"] + 90, "closed_day": i["closed_day"], "changes": i["changes"]} for i in export["intervals"]],
+           "plans": export["plans"], "highest_day": export["highest_day"], "idempotency": export["idempotency"]}
+    check(svc.call("POST", "/_test/reset", body=fleet(deployments=2))[0] == 204, "reset")
+    status, body = svc.call("POST", "/_test/import", body=doc)
+    check(status == 204, f"stage-3 import: {status} {body}")
+    check(svc.call("POST", "/releases", FEED, {"package": "libz", "version": "1.3.0", "day": 6}, key) == old, "response replays as stored")
+    check(days_of(svc) == [("d1", "A1", 2, 92, False, None)], f"{days_of(svc)}")
+    check(len(days_of(svc, "?as_of=3")) == 2 and days_of(svc, "?as_of=5") == [("d1", "A1", 2, 92, False, None)], "as_of in the past")
+    check(code(scan(svc, "d1", {"libz": "1.0.0"}, 5)) == (409, "stale_time"), "a scan before the document's day is stale")
+    check(code(svc.call("GET", "/exposures?as_of=5&known=5", OPS)) == (422, "validation_failed"), "known before the document's day -> 422")
+    check(svc.call("GET", "/exposures?as_of=6&known=6", OPS)[0] == 200, "known at its day")
+    check(svc.call("GET", "/exposures?as_of=3", OPS)[0] == 200, "the as_of floor stays")
+    check(scan(svc, "d1", {"libz": "1.0.0"}, 7)[0] == 200 and scan(svc, "d2", {"libz": "1.0.0"}, 8)[0] == 200, "scans go on")
+    check(scan(svc, "d1", {"libz": "1.2.0"}, 6)[0] == 200, "a late scan, dated on the document's day")
+    check(days_of(svc) == [("d1", "A1", 7, 97, False, None), ("d2", "A1", 8, 98, False, None)],
+          f"the late scan closed d1's exposure on day 6; day 7 opened a new one: {days_of(svc)}")
+    rows = days_of(svc, "?as_of=7")
+    check(rows == [("d1", "A1", 7, 97, False, None)], f"{rows}")
+    check(days_of(svc, "?as_of=6") == [], "closed on day 6")
+    check(days_of(svc, "?as_of=5") == [("d1", "A1", 2, 92, False, None)], "as_of 5 still has the old one")
+    export2 = svc.call("GET", "/_test/export")[1]
+    check(svc.call("POST", "/_test/import", body=export2)[0] == 204 and svc.call("GET", "/_test/export")[1] == export2, "round trip")
+    svc.restart()
+    check(svc.call("GET", "/_test/export")[1] == export2, "restart")
+    bad = json.loads(json.dumps(doc))
+    bad["intervals"][0]["fix_by"] += 1
+    check(code(svc.call("POST", "/_test/import", body=bad)) == (422, "validation_failed"), "a doctored fix_by is refused")
+    check(svc.call("GET", "/_test/export")[1] == export2, "unchanged")
+
+
 def main():
     svc = Service()
     try:

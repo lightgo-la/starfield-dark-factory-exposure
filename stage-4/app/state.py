@@ -19,6 +19,7 @@ of what was `known` on a day leaves out the scans accepted after the first reque
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right, insort
+import itertools
 from functools import lru_cache
 
 from .validation import (Invalid, canonical, day_of, ecosystem_of, exact, id_of, int_in, is_int,
@@ -126,8 +127,7 @@ class Deployment:  # pylint: disable=too-many-instance-attributes,too-few-public
     """One deployment: its settings, what its latest scan reported, its open exposures and the
     history of all of them."""
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "wset", "packages",
-                 "last_scan_day", "exposures", "freezes", "via", "settings", "scans", "closed",
-                 "base")
+                 "last_scan_day", "exposures", "freezes", "via", "settings", "scans", "closed")
 
     def __init__(self, deployment_id: str, team_id: str, criticality: int, windows: list[int]):
         self.deployment_id, self.team_id = deployment_id, team_id
@@ -143,9 +143,6 @@ class Deployment:  # pylint: disable=too-many-instance-attributes,too-few-public
         # (day, seq, ((package key, version), ...)) in (day, seq) order; seq 0: imported
         self.scans: list[tuple] = []
         self.closed: list[tuple[str, dict]] = []    # (advisory_id, exposure with its closed_day)
-        # what an import left, from which the exposures are worked out again after a late scan:
-        # {"running": {key: text}, "records": [(advisory_id, exposure)]}
-        self.base: dict | None = None
 
     def set_windows(self, windows: list[int]) -> None:
         """Replace the maintenance windows."""
@@ -266,6 +263,10 @@ class Advisory:  # pylint: disable=too-many-instance-attributes,too-few-public-m
     def at(self, day: int, seq: int):
         """The revision (day, seq, ranges, parsed, severity) in force at the moment (`day`,
         `seq`), or None before its publication or after its withdrawal."""
+        revs = self.revs
+        if len(revs) == 1 and self.gone is None:        # the usual case
+            rev = revs[0]
+            return rev if rev[0] < day or (rev[0] == day and rev[1] <= seq) else None
         if self.gone is not None and self.gone <= (day, seq):
             return None
         found = None
@@ -581,7 +582,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if late:
             self.late_scans.append((self.seq, day, deployment_id))
             self.known_cache.clear()
-            self.rebuild(deployment)
+            self.rebuild(deployment, day)
             return
         deployment.packages = {k: v for k, v in packages}
         deployment.via = self.compute_via(deployment.packages)
@@ -609,47 +610,54 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 exposure["version"] = text
                 touch_changes(exposure["changes"], day, text, via)
 
-    def rebuild(self, deployment: Deployment) -> None:
-        """Work a deployment's exposures out again, moment by moment (after a late scan)."""
-        running, via, held, made = self.replay(deployment)
+    def rebuild(self, deployment: Deployment, start: int) -> None:
+        """Work a deployment's exposures out again from the end of day `start - 1` on (after a
+        scan dated `start`, which is not the latest moment)."""
+        running, via, held, made = self.replay(deployment, start)
         deployment.packages, deployment.via, deployment.exposures = running, via, held
         deployment.closed = [(a, ex) for a, ex in made if "closed_day" in ex]
 
-    def replay(self, deployment: Deployment, cut: int | None = None, upto: int | None = None):  # pylint: disable=too-many-locals,too-many-branches
-        """What replaying a deployment's moments gives: (what it runs, its `via`, the exposures
-        held, every exposure as (advisory_id, exposure)). Only requests accepted before sequence
-        number `cut`, and dated at most `upto`, are replayed. After an import the replay starts
-        from what the import left."""
-        base = deployment.base
-        running: dict[str, str] = {}
+    def replay(self, deployment: Deployment, start: int, cut: int | None = None,  # pylint: disable=too-many-locals,too-many-branches
+               upto: int | None = None):
+        """What replaying a deployment's moments from day `start` on gives: (what it runs, its
+        `via`, the exposures held, every exposure as (advisory_id, exposure)). What stood at the
+        end of day `start - 1` is read off what the deployment has now, which no request in the
+        replay can change; only requests accepted before sequence number `cut`, and dated at most
+        `upto`, are replayed."""
+        scans = deployment.scans
+        first = bisect_left(scans, (start,))
+        running = dict(scans[first - 1][2]) if first else {}
         held: dict[str, dict] = {}
         made: list[tuple[str, dict]] = []
-        keys: set[str] = set()
-        if base is not None:
-            running = dict(base["running"])
-            keys.update(running)
-            for advisory_id, ex in base["records"]:
-                ex = {**ex, "changes": [list(c) for c in ex["changes"]]}
-                made.append((advisory_id, ex))
-                if "closed_day" not in ex:
-                    held[advisory_id] = ex
+        for advisory_id, ex in itertools.chain(deployment.exposures.items(), deployment.closed):
+            if ex["opened_day"] >= start:
+                continue
+            closed = ex.get("closed_day")
+            if closed is not None and closed < start:
+                made.append((advisory_id, ex))      # over before `start`: nothing here changes it
+                continue
+            changes = [list(c) for c in ex["changes"] if c[0] < start]
+            then = {"package": ex["package"], "version": changes[-1][1],
+                    "opened_day": ex["opened_day"], "changes": changes}
+            held[advisory_id] = then
+            made.append((advisory_id, then))
         via = self.compute_via(running) if running else {}
+        keys = set(running)
         moments = []
-        for day, seq, packages in deployment.scans:
-            if (base is not None and seq == 0) or (cut is not None and seq >= cut) \
-                    or (upto is not None and day > upto):
+        for day, seq, packages in scans[first:]:
+            if (cut is not None and seq >= cut) or (upto is not None and day > upto):
                 continue
             moments.append((day, seq, None, packages))
             keys.update(k for k, _ in packages)
         for key in keys:
             for advisory in self.all_by_package.get(key, ()):
                 for rev in advisory.revs:
-                    if not ((base is not None and rev[1] == 0) or (cut is not None and rev[1] >= cut)
-                            or (upto is not None and rev[0] > upto)):
+                    if rev[0] >= start and not ((cut is not None and rev[1] >= cut)
+                                                or (upto is not None and rev[0] > upto)):
                         moments.append((rev[0], rev[1], advisory, None))
                 gone = advisory.gone
-                if gone is not None and not ((cut is not None and gone[1] >= cut)
-                                             or (upto is not None and gone[0] > upto)):
+                if gone is not None and gone[0] >= start and not (
+                        (cut is not None and gone[1] >= cut) or (upto is not None and gone[0] > upto)):
                     moments.append((gone[0], gone[1], advisory, None))
         moments.sort(key=lambda m: (m[0], m[1]))
         previous = None
@@ -658,12 +666,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 if packages == previous:
                     continue                # nothing it says is new
                 previous = packages
-                running = dict(packages)
+                before, running = running, dict(packages)
                 via = self.compute_via(running)
                 check = {}
-                for key in running:
-                    for found in self.all_by_package.get(key, ()):
-                        check[found.advisory_id] = found
+                for key, text in packages:      # only a package that changed can change what covers it
+                    if before.get(key) != text:
+                        for found in self.all_by_package.get(key, ()):
+                            check[found.advisory_id] = found
                 for advisory_id in held:
                     check[advisory_id] = self.advisories[advisory_id]
             else:
@@ -710,12 +719,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             redone = self.known_cache.get((cut, as_of))
             if redone is None:
                 redone = {}
+                starts: dict[str, int] = {}
                 place = bisect_left(self.late_scans, (cut,))
                 for _, day, deployment_id in self.late_scans[place:]:
-                    if day <= as_of and deployment_id not in redone:
-                        deployment = self.deployments[deployment_id]
-                        redone[deployment_id] = self.replay(deployment, cut, as_of)[3]
-                if len(self.known_cache) >= 4:
+                    if day <= as_of and day < starts.get(deployment_id, day + 1):
+                        starts[deployment_id] = day
+                for deployment_id, first in starts.items():
+                    redone[deployment_id] = self.replay(
+                        self.deployments[deployment_id], first, cut, as_of)[3]
+                if len(self.known_cache) >= 12:
                     self.known_cache.pop(next(iter(self.known_cache)))
                 self.known_cache[(cut, as_of)] = redone
         return Reading(self, as_of, cut, redone, False)
@@ -756,21 +768,36 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         reading = self.view_of(as_of, known)
         day = reading.day
         opened = overdue = exploited = risk = 0
+        facts: dict[str, tuple] = {}            # advisory -> (severity, exploited factor, band days)
+        acceptances = self.acceptances
         for deployment in self.deployments.values():
-            entries = reading.entries(deployment)
-            if not entries:
-                continue
-            criticality = reading.criticality(deployment)
-            for advisory_id, ex, _, _ in entries:
-                severity, flagged = reading.fact(advisory_id)
-                accepted = reading.accepted(deployment.deployment_id, advisory_id)
-                late = day > fix_by_day(ex["opened_day"], severity) and accepted is None
+            if reading.live:
+                if not deployment.exposures:
+                    continue
+                entries = deployment.exposures.items()
+                criticality = deployment.criticality
+            else:
+                found = reading.entries(deployment)
+                if not found:
+                    continue
+                entries = [(a, ex) for a, ex, _, _ in found]
+                criticality = reading.criticality(deployment)
+            did = deployment.deployment_id
+            for advisory_id, ex in entries:
+                fact = facts.get(advisory_id)
+                if fact is None:
+                    severity, flagged = reading.fact(advisory_id)
+                    fact = facts[advisory_id] = (severity, flagged, fix_by_day(0, severity))
+                severity, flagged, span = fact
                 opened += 1
-                overdue += late
                 exploited += flagged
-                if accepted is None:
-                    risk += (criticality * severity * (EXPLOITED_FACTOR if flagged else 1)
-                             * (OVERDUE_FACTOR if late else 1))
+                if acceptances and (did, advisory_id) in acceptances and \
+                        self.accepted_until(did, advisory_id, day) is not None:
+                    continue                    # accepted: open, but nothing weighs
+                late = day > ex["opened_day"] + span
+                overdue += late
+                risk += (criticality * severity * (EXPLOITED_FACTOR if flagged else 1)
+                         * (OVERDUE_FACTOR if late else 1))
         return {"day": day, "open_exposures": opened, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
@@ -801,15 +828,6 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                                           key=lambda item: (item[0], item[1]["opened_day"])):
                 intervals.append(self.interval_doc(did, advisory_id, ex))
 
-        def base_doc(deployment: Deployment):
-            base = deployment.base
-            if base is None:
-                return None
-            return {"running": [{**named(k), "version": base["running"][k]}
-                                for k in sorted(base["running"])],
-                    "intervals": [self.interval_doc(deployment.deployment_id, a, ex)
-                                  for a, ex in base["records"]]}
-
         return {
             "format": FORMAT,
             "config": self.config,
@@ -828,8 +846,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                               "day": day} for start, until, day in d.freezes],
                  "settings": [[day, crit, list(windows)] for day, crit, windows in d.settings],
                  "scans": [[day, seq, [{**named(k), "version": v} for k, v in packages]]
-                           for day, seq, packages in d.scans],
-                 "base": base_doc(d)}
+                           for day, seq, packages in d.scans]}
                 for d in (self.deployments[i] for i in self.dep_order)],
             "releases": [{**named(k), "version": text, "day": day, "requires": requires}
                          for k, found in self.releases.items()
@@ -930,10 +947,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if not isinstance(rows, list) or len(rows) != len(state.deployments):
             raise Invalid("deployments do not match the configuration")
         seen = set()
-        bases = {}
         for row in rows:
             exact(row, ("deployment_id", "criticality", "windows", "last_scan_day", "packages",
-                        "freezes", "settings", "scans", "base"), what="a deployment")
+                        "freezes", "settings", "scans"), what="a deployment")
             deployment = state.deployments.get(row["deployment_id"]) \
                 if isinstance(row["deployment_id"], str) else None
             if deployment is None or deployment.deployment_id in seen:
@@ -990,7 +1006,6 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     raise Invalid("the last scan is not the current one")
             elif deployment.last_scan_day is not None or deployment.packages:
                 raise Invalid("a deployment runs packages without a scan")
-            bases[deployment.deployment_id] = row["base"]
 
         if not isinstance(doc["yanks"], list):
             raise Invalid("yanks must be a list")
@@ -1129,21 +1144,6 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if doc["exposures"] != state.exposure_docs():
             raise Invalid("exposures do not match what the deployments run")
 
-        for did, given in bases.items():
-            if given is None:
-                continue
-            exact(given, ("running", "intervals"), what="a base")
-            if not isinstance(given["intervals"], list):
-                raise Invalid("a base's intervals must be a list")
-            records = []
-            for row in given["intervals"]:
-                deployment, advisory_id, ex = interval_of(row, "a base interval")
-                if deployment.deployment_id != did:
-                    raise Invalid("a base interval names another deployment")
-                records.append((advisory_id, ex))
-            state.deployments[did].base = {"running": running_of(given["running"]),
-                                           "records": records}
-
         if not isinstance(doc["late_scans"], list):
             raise Invalid("late_scans must be a list")
         for entry in doc["late_scans"]:
@@ -1219,8 +1219,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 def upgrade_document_3(doc: dict) -> dict:  # pylint: disable=too-many-locals
     """A document exported by the stage-3 service as one of this service's: its advisories were
     never revised, it has no acceptances, and the quarter goes on from its highest day, before
-    which no scan is accepted and nothing earlier can be named by `known`. What it records of
-    each deployment stays as the base later moments are worked out from. Raises `Invalid` unless
+    which no scan is accepted and nothing earlier can be named by `known`. Raises `Invalid` unless
     it is whole."""
     exact(doc, ("format", "config", "tokens", "history_from", "deployments", "releases", "yanks",
                 "advisories", "exposures", "intervals", "plans", "highest_day", "idempotency"),
@@ -1239,7 +1238,6 @@ def upgrade_document_3(doc: dict) -> dict:  # pylint: disable=too-many-locals
         advisories.append({**row, "amended_day": None, "withdrawn_day": None,
                            "revisions": [[row["published_day"], 0, row["ranges"], row["severity"]]],
                            "gone": None, "flag_seq": 0})
-    intervals: dict[str, list] = {}
     rows = []
     for row in doc["intervals"]:
         exact(row, ("deployment_id", "advisory_id", "opened_day", "fix_by", "closed_day",
@@ -1253,8 +1251,6 @@ def upgrade_document_3(doc: dict) -> dict:  # pylint: disable=too-many-locals
         out = {k: row[k] for k in ("deployment_id", "advisory_id", "opened_day", "closed_day",
                                    "changes")}
         rows.append(out)
-        if isinstance(row["deployment_id"], str):
-            intervals.setdefault(row["deployment_id"], []).append(out)
     deployments = []
     for row in doc["deployments"]:
         exact(row, ("deployment_id", "criticality", "windows", "last_scan_day", "packages",
@@ -1266,9 +1262,7 @@ def upgrade_document_3(doc: dict) -> dict:  # pylint: disable=too-many-locals
             if not isinstance(entry, list) or len(entry) != 2:
                 raise Invalid("a scan is [day, packages]")
             scans.append([entry[0], 0, entry[1]])
-        deployments.append({**row, "scans": scans, "base": {
-            "running": row["packages"],
-            "intervals": intervals.get(row["deployment_id"], [])}})
+        deployments.append({**row, "scans": scans})
     return {"format": FORMAT, "config": doc["config"], "tokens": doc["tokens"],
             "history_from": doc["history_from"], "known_from": floor, "late_floor": floor,
             "seq": 0, "raises": [], "late_scans": [], "deployments": deployments,

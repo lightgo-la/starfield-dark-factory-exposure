@@ -391,6 +391,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     raise Invalid("an upgrade names an unknown deployment")
                 package_of(upgrade["package"])
                 version_of(upgrade["version"])
+                if not state.released(upgrade["package"], upgrade["version"]):
+                    raise Invalid("an upgrade names an unreleased version")
             state.plans[day] = {"day": day, "slots": row["slots"], "upgrades": [
                 {"deployment_id": u["deployment_id"], "package": u["package"],
                  "version": u["version"]} for u in row["upgrades"]]}
@@ -442,7 +444,7 @@ def validate_reset(body) -> dict:  # pylint: disable=too-many-locals
         if deployment_id in deployment_ids:
             raise Invalid("deployment ids must be unique")
         deployment_ids.add(deployment_id)
-        if row["team_id"] not in team_ids:
+        if id_of(row["team_id"], "team_id") not in team_ids:
             raise Invalid("a deployment names a team that is not listed")
         deployments.append({"deployment_id": deployment_id, "team_id": row["team_id"],
                             "criticality": int_in(row["criticality"], 1, 5, "criticality"),

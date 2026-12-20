@@ -392,6 +392,15 @@ def test_reset_and_import(svc):
     bad = fleet()
     bad["deployments"][0]["windows"] = [1, 1]
     check(svc.call("POST", "/_test/reset", body=bad)[0] == 422, "duplicate windows -> 422")
+    for odd in ([], {}, [None], [[]], {"a": 1}, [{}], 5, None, True, ""):
+        bad = fleet()
+        bad["deployments"][0]["team_id"] = odd
+        check(code(svc.call("POST", "/_test/reset", body=bad)) == (422, "validation_failed"),
+              f"team_id {odd!r} in reset -> 422")
+        bad = fleet()
+        bad["teams"][0]["team_id"] = odd
+        check(code(svc.call("POST", "/_test/reset", body=bad)) == (422, "validation_failed"),
+              f"team entry team_id {odd!r} in reset -> 422")
     bad = fleet()
     bad["deployments"][0]["extra"] = 1
     check(svc.call("POST", "/_test/reset", body=bad)[0] == 422, "unknown field in reset -> 422")

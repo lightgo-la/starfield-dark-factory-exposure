@@ -401,7 +401,10 @@ class Service:  # pylint: disable=too-many-instance-attributes
             return 200, dump(self.state.export())
         body = parse_body(raw)
         if name == "reset":
-            config = validate_reset(body)
+            try:
+                config = validate_reset(body)
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError) as why:
+                raise Invalid(f"not a valid reset body: {str(why)[:80]}") from None
             fresh = State(config)
             self.journal.replace({"op": "reset", "config": config})
         else:
